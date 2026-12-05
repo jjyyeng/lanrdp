@@ -11,6 +11,7 @@
 #include <QVector>
 
 #include <QHash>
+#include <QSet>
 
 #include <functional>
 #include <memory>
@@ -109,6 +110,26 @@ public:
 
     // 是否还有「待兑现的强制关键帧」请求（诊断 / 测试用）。
     bool keyframeRequested() const { return forceKeyframe_; }
+
+    // 该目标是否正「等一个新的关键帧」（诊断 / 测试用）。
+    //
+    // 它为真表示这个目标因背压漏掉过帧，参考链已断；在收到一个 IDR 之前
+    // 一律不放行 —— 放行 P 帧的后果是解码端花屏到下一个自然关键帧。
+    bool targetAwaitsKeyframe(Session *session) const
+    {
+        return awaitingKeyframe_.contains(session);
+    }
+
+    // 当前生效的积压上限（按实际编码方式与码率派生）。
+    //
+    // 对外可见是有用的：它把「8 MB」这种无口径的常量换成了「对端最多落后多少」，
+    // 日志与诊断都该按这个口径说话。
+    qint64 pendingLimitBytes() const;
+
+    // 累计「因慢目标而主动请求 IDR」的次数（诊断 / 测试用）。
+    // 与新目标接入时的自动请求分开计 —— 两者语义不同，混在一起就分不清
+    // 「是有人新连进来」还是「有人在掉队」。
+    int keyframeRequestCount() const { return keyframeRequestCount_; }
 
     void start();
     void stop();
@@ -299,9 +320,30 @@ private:
     // 本 tick 内被判定为「持续超标」的目标，遍历结束后统一移除。
     QVector<Session *>    droppedTargets_;
 
-    // 积压硬上限。超过即跳过本帧（4K 裸帧一帧 ≈ 33 MB，8 MB 仍小于一帧，
-    // 故慢端基本每帧被跳过、快端完全不受影响）。
-    static constexpr qint64 kMaxPendingBytes = 8 * 1024 * 1024;
+    // 积压硬上限。超过即跳过本帧。
+    //
+    // ⚠️ **必须按编码方式分口径**，一个字节数不能同时服务两条路径：
+    // · 裸帧：一帧 ≈ 33 MB（4K），上限取 8 MB（小于一帧 ⇒ 慢端逐帧被跳过）。
+    // · H.264：同一帧只有几十 KB，8 MB 等于**五秒多的陈旧画面**（12 Mbps 下
+    //   约 1.5 MB/s）。上限改为按码率折算的时长，见 pendingLimitBytes()。
+    static constexpr qint64 kRawPendingLimitBytes = 8 * 1024 * 1024;
+    // H.264 下允许排队的时长（秒）。0.75 s ≈ 15 帧 @20 fps。
+    static constexpr double kH264PendingSeconds = 0.75;
+    // 派生下限：码率再低也不让上限小到「一帧 IDR 就顶破」。
+    static constexpr qint64 kMinPendingLimitBytes = 256 * 1024;
+
+    // 因跳帧而等待新关键帧的目标。跳过的若是 IDR，同样要置位 ——
+    // 它没收到就是没收到，与「没收到 P 帧」对参考链的破坏完全一样。
+    QSet<Session *> awaitingKeyframe_;
+    // 主动请求 IDR 的限频（IDR 是 P 帧的 5–10 倍大，请求太勤会反过来推高积压）。
+    QElapsedTimer keyframeClock_;
+    qint64        lastKeyframeRequestMs_ = -1;
+    int           keyframeRequestCount_  = 0;
+    static constexpr qint64 kKeyframeRequestMinMs = 500;
+
+    // 空 = 上次请求已过去够久，可以再要一个 IDR。
+    void requestKeyframeThrottled();
+
     // 持续超标多久后放弃该目标（毫秒，**墙钟**，与抓帧间隔和出帧率无关）。
     static constexpr int kMaxCongestionMs = 5000;
 

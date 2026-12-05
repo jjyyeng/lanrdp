@@ -62,7 +62,7 @@ bool ScreenStreamer::targetAcceptsFrame(Session *session)
         return false;
 
     const qint64 pending = pendingSource_ ? pendingSource_() : session->pendingBytes();
-    if (pending <= kMaxPendingBytes) {
+    if (pending <= pendingLimitBytes()) {
         congestedSinceMs_.remove(session);
         return true;
     }
@@ -108,11 +108,49 @@ void ScreenStreamer::dropCongestedTargets()
     for (Session *session : dead) {
         targets_.removeAll(session);
         congestedSinceMs_.remove(session);
+        awaitingKeyframe_.remove(session);
         emit targetCongested(session,
                              QStringLiteral("发送队列积压持续超过 %1 MB（%2 ms），已停止推帧")
-                                 .arg(kMaxPendingBytes / (1024 * 1024))
+                                 .arg(static_cast<double>(pendingLimitBytes()) / (1024.0 * 1024.0), 0,
+                                      'f', 1)
                                  .arg(kMaxCongestionMs));
     }
+}
+
+// 积压上限按「当前实际编码方式」派生。
+//
+// 同一个字节数在两条路径上换算出的秒数差两个数量级：裸帧一帧 33 MB、
+// H.264 一帧几十 KB。按裸帧口径定的 8 MB 用在 H.264 上，等于允许五秒多的
+// 陈旧画面（12 Mbps ≈ 1.5 MB/s）—— 表现是「画面越拖越旧」而不是「降质但跟手」。
+qint64 ScreenStreamer::pendingLimitBytes() const
+{
+    if (effectiveCodec() != StreamCodec::H264)
+        return kRawPendingLimitBytes;
+
+    const int    bitrate = h264Bitrate_ > 0 ? h264Bitrate_ : 12 * 1000 * 1000;
+    const qint64 limit   = static_cast<qint64>(bitrate / 8.0 * kH264PendingSeconds);
+    return qBound(kMinPendingLimitBytes, limit, kRawPendingLimitBytes);
+}
+
+// 要一个 IDR，但别要得太勤。
+//
+// IDR 是 P 帧的 5–10 倍大，慢端每跳一帧就要一个 IDR 的话，等于用最贵的帧
+// 去追最堵的管道 —— 越修越堵。所以「跳帧」只置位等待标记，真正的请求发生在
+// **积压已经降下来之后**（见 sendH264Units），并且这里再做一道时间限频。
+void ScreenStreamer::requestKeyframeThrottled()
+{
+    if (forceKeyframe_)
+        return; // 已经有一个待发的 IDR 排在前面
+
+    if (!keyframeClock_.isValid())
+        keyframeClock_.start();
+    const qint64 now = keyframeClock_.elapsed();
+    if (lastKeyframeRequestMs_ >= 0 && now - lastKeyframeRequestMs_ < kKeyframeRequestMinMs)
+        return;
+
+    lastKeyframeRequestMs_ = now;
+    forceKeyframe_         = true;
+    ++keyframeRequestCount_;
 }
 
 void ScreenStreamer::setIntervalMs(int ms)
@@ -194,6 +232,7 @@ void ScreenStreamer::removeTarget(Session *session)
 {
     targets_.removeAll(session);
     congestedSinceMs_.remove(session);
+    awaitingKeyframe_.remove(session);
     droppedTargets_.removeAll(session);
 }
 
@@ -201,6 +240,7 @@ void ScreenStreamer::clearTargets()
 {
     targets_.clear();
     congestedSinceMs_.clear();
+    awaitingKeyframe_.clear();
     droppedTargets_.clear();
 }
 
@@ -674,11 +714,25 @@ void ScreenStreamer::sendH264Units(const QVector<H264EncodedFrame> &units, int w
 
         int pushed = 0;
         for (Session *target : std::as_const(targets_)) {
-            if (targetAcceptsFrame(target)) {
-                target->sendFrame(static_cast<std::uint8_t>(FrameType::ScreenFrameH264), payload);
-                ++pushed;
-                bytesSent_ += static_cast<quint64>(payload.size());
+            if (!targetAcceptsFrame(target)) {
+                // 这一帧它收不到 ⇒ 参考链从这里断开。恢复后必须从 IDR 重新起步：
+                // 直接放行 P 帧的后果是它引用着自己没收到的帧，解码端要么解失败丢帧、
+                // 要么花屏到下一个自然关键帧（GOP 2 s），而慢端一震荡就会反复断。
+                awaitingKeyframe_.insert(target);
+                continue;
             }
+            if (awaitingKeyframe_.contains(target)) {
+                if (!unit.keyframe) {
+                    // 积压已经降下来了，但这一帧不能独立解码 —— 放行等于让对端花屏。
+                    // 主动要一个 IDR 继续等（限频；多个目标共用同一个 IDR）。
+                    requestKeyframeThrottled();
+                    continue;
+                }
+                awaitingKeyframe_.remove(target);
+            }
+            target->sendFrame(static_cast<std::uint8_t>(FrameType::ScreenFrameH264), payload);
+            ++pushed;
+            bytesSent_ += static_cast<quint64>(payload.size());
         }
         dropCongestedTargets();
         if (pushed > 0)

@@ -23,6 +23,9 @@ private slots:
     void derivedParamsNeverRaiseFpsAboveUserValue();
     void derivedParamsCongestionDropsBitrateFirst();
 
+    // 水位是「延迟」的代理：写死字节数会让同一阈值在不同码率下代表不同秒数
+    void derivedWatermarksTrackBitrate();
+
     // 码率不可调的路径（裸帧）：拥塞直接降帧率、恢复直接升帧率，不空转
     void unadjustableBitrateDropsFpsImmediately();
     void unadjustableBitrateRestoresFpsImmediately();
@@ -183,6 +186,37 @@ void TestAdaptive::unadjustableBitrateRestoresFpsImmediately()
     const lanrdp::AdaptiveState next = lanrdp::adaptStep(kLow, {8000000, 10}, raw);
     QCOMPARE(next.bitrateBps, 8000000);  // 码率不动
     QCOMPARE(next.fps, 20);              // 帧率翻倍回升
+}
+
+// 水位是**延迟**的代理，不是一个绝对值。
+//
+// 旧实现写死 2 MB / 512 KB：同一份代码在 4 Mbps（500 KB/s）下代表 4 秒落后，
+// 在 16 Mbps 下代表 1 秒 —— 触发降码率时用户看到的东西差了四倍。而 12 Mbps
+// 下 2 MB 就已经是 1.3 秒。派生后统一约 1/3 秒，迟滞比保持 4:1。
+void TestAdaptive::derivedWatermarksTrackBitrate()
+{
+    const lanrdp::AdaptiveParams p12 = lanrdp::deriveAdaptiveParams(12000000, 20);
+    QCOMPARE(p12.highWatermark, qint64(500000));
+    QCOMPARE(p12.lowWatermark, qint64(125000));
+
+    const lanrdp::AdaptiveParams p4 = lanrdp::deriveAdaptiveParams(4000000, 20);
+    QCOMPARE(p4.highWatermark, qint64(500000 / 3));
+    QCOMPARE(p4.lowWatermark, qint64(500000 / 3 / 4));
+
+    // 本质判据：换算成「对端落后多少秒」必须接近常量（与码率无关）
+    for (int bitrate : {4000000, 8000000, 16000000}) {
+        const lanrdp::AdaptiveParams derived = lanrdp::deriveAdaptiveParams(bitrate, 20);
+        const double                seconds = derived.highWatermark / (bitrate / 8.0);
+        QVERIFY2(seconds > 0.25 && seconds < 0.8,
+                 qPrintable(QStringLiteral("%1 bps 下高水位折合 %2 秒，超出 0.25~0.8 秒")
+                                .arg(bitrate)
+                                .arg(seconds, 0, 'f', 2)));
+        QVERIFY2(derived.lowWatermark < derived.highWatermark, "迟滞必须留出中间带");
+    }
+
+    // 极低码率下按比例算会小于一个 IDR ⇒ 有下限兜底，不会每帧都超
+    const lanrdp::AdaptiveParams slow = lanrdp::deriveAdaptiveParams(200000, 20);
+    QCOMPARE(slow.highWatermark, qint64(128 * 1024));
 }
 
 QTEST_GUILESS_MAIN(TestAdaptive)

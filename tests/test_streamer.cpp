@@ -7,6 +7,7 @@
 #include "host/ScreenStreamer.h"
 #include "net/Session.h"
 #include "protocol/Frame.h"
+#include "protocol/H264Frame.h"
 #include "protocol/ScreenFrame.h"
 
 // 抓屏流分发到 Session
@@ -34,6 +35,12 @@ private slots:
     void persistentlyCongestedTargetIsDropped();
     void congestionDetectedWithoutNewFrames();
     void rawPathAlsoThrottlesFps();
+
+    // 背压阈值必须按编码方式分口径（裸帧一帧 33 MB，H.264 一帧几十 KB）
+    void pendingLimitTracksCodecAndBitrate();
+
+    // H.264 下跳帧会断参考链：恢复时必须从关键帧重新起步，不能盲放 P 帧
+    void congestedH264TargetResyncsThroughKeyframe();
 
     // NV12 快速路径：不产出 QImage（省掉一次 33 MB 往返），但尺寸与帧照旧
     void h264FastPathSkipsImageButReportsSize();
@@ -598,6 +605,131 @@ void TestStreamer::rawPathAlsoThrottlesFps()
     // 裸帧无码率可降 ⇒ 应直接降帧率：间隔 50ms → 100ms
     QTRY_COMPARE_WITH_TIMEOUT(streamer.intervalMs(), 100, 5000);
     streamer.stop();
+}
+
+// ---------------------------------------------------------------------------
+// 背压阈值必须按编码方式分口径
+//
+// 病灶：`kMaxPendingBytes = 8 MB` 是照 4K **裸帧**（一帧 33 MB）定的。
+// 同一份 H.264 在 12 Mbps 下每帧只有 75 KB ⇒ 8 MB 等于五秒多的陈旧画面，
+// 触发时对端早已落后五秒，「降质但跟手」变成「越拖越旧」。
+// ---------------------------------------------------------------------------
+void TestStreamer::pendingLimitTracksCodecAndBitrate()
+{
+    QTcpServer server;
+    QTcpSocket client;
+    QTcpSocket *serverSide = makeLoopbackServerSide(&server, &client);
+    QVERIFY(serverSide != nullptr);
+    lanrdp::Session session(serverSide);
+
+    lanrdp::ScreenStreamer streamer;
+    streamer.setSource([](QImage *out) { *out = makeImage(320, 240); return lanrdp::CaptureStatus::Ok; });
+    streamer.setIntervalMs(20);
+
+    // 编码器还没建 ⇒ 实际是裸帧路径 ⇒ 只能按裸帧口径（小于一帧）
+    QCOMPARE(streamer.pendingLimitBytes(), qint64(8 * 1024 * 1024));
+
+    streamer.setCodec(lanrdp::StreamCodec::H264);
+    streamer.addTarget(&session);
+    streamer.start();
+    QTRY_VERIFY_WITH_TIMEOUT(streamer.h264Active(), 5000);
+
+    // 12 Mbps = 1.5 MB/s × 0.75 s = 1.125 MB
+    QCOMPARE(streamer.pendingLimitBytes(), qint64(12 * 1000 * 1000 / 8 * 3 / 4));
+
+    // 换成 4 Mbps：上限必须跟着降 —— 写死字节数会让低码率下的容忍时长大三倍
+    streamer.setH264Params(20, 4 * 1000 * 1000, 2);
+    QTRY_VERIFY_WITH_TIMEOUT(streamer.h264Active(), 5000);
+    QCOMPARE(streamer.pendingLimitBytes(), qint64(4 * 1000 * 1000 / 8 * 3 / 4));
+
+    streamer.stop();
+}
+
+// ---------------------------------------------------------------------------
+// H.264 下跳帧会断参考链：恢复必须从关键帧重新起步
+//
+// 病灶：`sendH264Units` 只是「本帧不发给这个目标」，不记任何状态。积压降下来
+// 之后放行的第一个 P 帧引用着它没收到的帧 ⇒ 解码端要么解失败丢帧、要么花屏到
+// 下一个自然关键帧（GOP 2 s）。而慢端一震荡就会反复断。
+// ---------------------------------------------------------------------------
+void TestStreamer::congestedH264TargetResyncsThroughKeyframe()
+{
+    QTcpServer server;
+    QTcpSocket client;
+    QTcpSocket *serverSide = makeLoopbackServerSide(&server, &client);
+    QVERIFY(serverSide != nullptr);
+    lanrdp::Session session(serverSide);
+
+    QByteArray received;
+    QObject::connect(&client, &QTcpSocket::readyRead,
+                     [&received, &client]() { received.append(client.readAll()); });
+
+    lanrdp::ScreenStreamer streamer;
+    streamer.setSource([](QImage *out) { *out = makeImage(320, 240); return lanrdp::CaptureStatus::Ok; });
+    streamer.setIntervalMs(20);
+    streamer.setCodec(lanrdp::StreamCodec::H264);
+    // GOP 拉到 10 秒：恢复时必须**靠自己请求**的 IDR，等不到自然关键帧。
+    // （用默认 2 秒会掩盖病灶 —— 只要把等待超时设得比 GOP 长，坏实现也能通过。）
+    streamer.setH264Params(20, 12 * 1000 * 1000, 10);
+    streamer.addTarget(&session);
+
+    streamer.start();
+    QTRY_VERIFY_WITH_TIMEOUT(streamer.framesSent() >= 3, 5000);
+    QTest::qWait(100);  // 让「跳帧之前」那批字节到齐，mark 才能落在一个干净的边界上
+
+    // 前置条件：编码器确实在出 P 帧。否则「恢复后第一帧是不是关键帧」根本无从谈起
+    //（若未来编码器在小画面上每帧都出 IDR，这条用例会静悄悄地失去意义）。
+    {
+        QByteArray    probe  = received;
+        qsizetype     used   = 0;
+        lanrdp::Frame probed;
+        int           nonKey = 0;
+        while (lanrdp::Frame::tryParse(probe, &probed, &used) == lanrdp::ParseStatus::Ok) {
+            if (probed.type == static_cast<quint8>(lanrdp::FrameType::ScreenFrameH264)) {
+                if (const auto h264 = lanrdp::decodeH264Frame(probed.payload); h264 && !h264->keyframe)
+                    ++nonKey;
+            }
+            probe.remove(0, used);
+            used = 0;
+        }
+        QVERIFY2(nonKey >= 1, "编码器没有产出 P 帧，本用例的前提不成立");
+    }
+
+    // 积压远超上限（12 Mbps 上限 1.125 MB）：该目标被跳过并进入「等关键帧」
+    streamer.setPendingSource([]() { return qint64(64 * 1024 * 1024); });
+    QTRY_VERIFY_WITH_TIMEOUT(streamer.targetAwaitsKeyframe(&session), 1000);
+
+    const qsizetype mark = received.size();
+
+    // 积压恢复：必须靠**新的 IDR** 才能继续，而不是把队列里的 P 帧放行。
+    // 超时 1.5 秒 —— 远小于 10 秒 GOP，所以「等自然关键帧」这条路走不通。
+    streamer.setPendingSource([]() { return qint64(0); });
+    QTRY_VERIFY_WITH_TIMEOUT(!streamer.targetAwaitsKeyframe(&session), 1500);
+    QTest::qWait(100);
+    streamer.stop();
+
+    QVERIFY2(streamer.keyframeRequestCount() >= 1,
+             "恢复必须主动请求关键帧 —— GOP 2 s 内等不到自然关键帧");
+
+    // 逐帧看恢复之后的流量：第一个 H.264 帧必须是关键帧
+    QByteArray  tail     = received.mid(mark);
+    qsizetype   consumed = 0;
+    lanrdp::Frame frame;
+    bool        sawH264  = false;
+    bool        isKey    = false;
+    while (lanrdp::Frame::tryParse(tail, &frame, &consumed) == lanrdp::ParseStatus::Ok) {
+        if (frame.type == static_cast<quint8>(lanrdp::FrameType::ScreenFrameH264)) {
+            if (const auto h264 = lanrdp::decodeH264Frame(frame.payload)) {
+                sawH264 = true;
+                isKey   = h264->keyframe;
+            }
+            break;
+        }
+        tail.remove(0, consumed);
+        consumed = 0;
+    }
+    QVERIFY2(sawH264, "积压恢复后应当继续收到 H.264 帧");
+    QVERIFY2(isKey, "恢复后的第一帧必须是关键帧，否则对端要花屏到下一个 GOP");
 }
 
 // ---------------------------------------------------------------------------

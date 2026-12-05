@@ -4,6 +4,9 @@
 #include <QImage>
 #include <QVector>
 
+#include <cstring>
+#include <thread>
+
 #include "common/ColorConvert.h"
 
 // BGRA -> NV12 色彩转换
@@ -20,6 +23,10 @@ private slots:
     void handlesOddDimensions();
     void rejectsInvalidInput();
     void nv12RoundTripsBackToRgb();
+    // 大尺寸走行级并行，结果必须与串行逐像素一致
+    void parallelFullSizeMatchesReference();
+    // 多个解码线程同时转换（一控多）时，结果不能互相干扰
+    void concurrentConversionsStayCorrect();
 
     // 转换 + 缩放（把「写全尺寸 ARGB32」这一步省掉）
     void scaledConversionFitsRequestedBox();
@@ -30,6 +37,8 @@ private slots:
     // 收益守卫的阈值定档（1/4）：面积比 > 1/4 回退全尺寸，恰好 1/4 仍缩
     void scaledConversionSkipsWhenNotWorthIt();
     void scaledConversionThresholdBoundaryIsInclusive();
+    // 大框缩放走行级并行，不能漏写任何一段行
+    void scaledConversionParallelCoversEveryRow();
 };
 
 namespace {
@@ -77,6 +86,48 @@ int uvAtV(const QByteArray &nv12, int width, int height, int cx, int cy)
     const int chromaWidth = (width + 1) / 2;
     const int base        = width * height + (cy * chromaWidth + cx) * 2 + 1;
     return static_cast<quint8>(nv12.at(base));
+}
+
+// 确定性伪随机的 NV12 缓冲：全 0 或纯色会让切块错误藏起来。
+QByteArray makeNv12(int yStride, int height)
+{
+    QByteArray data(yStride * height + yStride * ((height + 1) / 2), '\0');
+    quint32    seed = 0x12345678u;
+    for (int i = 0; i < data.size(); ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        data.data()[i] = static_cast<char>((seed >> 16) & 0xFF);
+    }
+    return data;
+}
+
+// 串行参照物：逐像素一轮到底，作为并行切块的对拍基准。
+QImage referenceNv12ToArgb32(const uchar *nv12, int yStride, int width, int height)
+{
+    const uchar *yPlane  = nv12;
+    const uchar *uvPlane = nv12 + static_cast<qsizetype>(yStride) * height;
+
+    QImage image(width, height, QImage::Format_ARGB32);
+    for (int y = 0; y < height; ++y) {
+        auto        *dst   = reinterpret_cast<QRgb *>(image.scanLine(y));
+        const uchar *yRow  = yPlane + static_cast<qsizetype>(y) * yStride;
+        const uchar *uvRow = uvPlane + static_cast<qsizetype>(y / 2) * yStride;
+
+        for (int x = 0; x < width; ++x) {
+            const int c = x - (x % 2);
+            const int Y = yRow[x] - 16;
+            const int U = uvRow[c] - 128;
+            const int V = uvRow[c + 1] - 128;
+
+            const int r = (298 * Y + 409 * V + 128) >> 8;
+            const int g = (298 * Y - 100 * U - 208 * V + 128) >> 8;
+            const int b = (298 * Y + 516 * U + 128) >> 8;
+            dst[x]      = qRgba(r < 0 ? 0 : (r > 255 ? 255 : r),
+                                g < 0 ? 0 : (g > 255 ? 255 : g),
+                                b < 0 ? 0 : (b > 255 ? 255 : b),
+                                255);
+        }
+    }
+    return image;
 }
 
 } // namespace
@@ -231,6 +282,75 @@ void TestColorConvert::nv12RoundTripsBackToRgb()
     QVERIFY(lanrdp::nv12ToArgb32(nullptr, 8, 8, 8).isNull());
 }
 
+void TestColorConvert::parallelFullSizeMatchesReference()
+{
+    // 尺寸取奇数且明显超过并行阈值（80 万像素）：
+    // 奇高会让最后一块落到 clamp 边界上，正好守住「按行切块」最容易切错的地方。
+    const int        width   = 1921;
+    const int        height  = 1121;
+    const int        yStride = 1924;   // 故意不等于 width，顺带守住跨行偏移
+    const QByteArray nv12    = makeNv12(yStride, height);
+    const auto      *src     = reinterpret_cast<const uchar *>(nv12.constData());
+
+    const QImage expected = referenceNv12ToArgb32(src, yStride, width, height);
+
+    // 连转多轮：既查切块正确，也查池子的状态没有被上一轮污染。
+    for (int round = 1; round <= 3; ++round) {
+        const QImage actual = lanrdp::nv12ToArgb32(src, yStride, width, height);
+        QVERIFY2(!actual.isNull(), "转换返回了空图");
+        QCOMPARE(actual.size(), expected.size());
+
+        // 逐行报告而不是整图比较：这条用例守的是「某一段行没写对」，
+        // 只说「不一致」无法定位。
+        for (int y = 0; y < height; ++y) {
+            if (std::memcmp(actual.scanLine(y), expected.scanLine(y),
+                            static_cast<size_t>(width) * 4) != 0) {
+                QFAIL(qPrintable(QStringLiteral("第 %1 轮第 %2 行与串行结果不一致").arg(round).arg(y)));
+            }
+        }
+    }
+}
+
+void TestColorConvert::concurrentConversionsStayCorrect()
+{
+    // 一控多时每格一个解码线程，转换是真的会同时发生的。
+    // 并行池若是全局共享，两个调用会互相覆盖任务上下文 —— 这条用例守的就是这个。
+    const int        width   = 1024;
+    const int        height  = 1024;
+    const int        yStride = 1024;
+    const QByteArray nv12    = makeNv12(yStride, height);
+    const auto      *src     = reinterpret_cast<const uchar *>(nv12.constData());
+
+    const QImage expected = referenceNv12ToArgb32(src, yStride, width, height);
+
+    auto worker = [&](int rounds, bool *ok) {
+        for (int i = 0; i < rounds; ++i) {
+            const QImage actual = lanrdp::nv12ToArgb32(src, yStride, width, height);
+            if (actual.isNull()) {
+                *ok = false;
+                return;
+            }
+            for (int y = 0; y < height; ++y) {
+                if (std::memcmp(actual.scanLine(y), expected.scanLine(y),
+                                static_cast<size_t>(width) * 4) != 0) {
+                    *ok = false;
+                    return;
+                }
+            }
+        }
+    };
+
+    bool okA = true;
+    bool okB = true;
+    std::thread first(worker, 20, &okA);
+    std::thread second(worker, 20, &okB);
+    first.join();
+    second.join();
+
+    QVERIFY2(okA, "一路并发转换的结果与串行不一致");
+    QVERIFY2(okB, "另一路并发转换的结果与串行不一致");
+}
+
 // ---------------------------------------------------------------------------
 // nv12ToArgb32Scaled
 // ---------------------------------------------------------------------------
@@ -369,6 +489,43 @@ void TestColorConvert::scaledConversionThresholdBoundaryIsInclusive()
 
     // 差一点点（121x121 -> 面积比 0.254 > 1/4）就该回退，说明边界是**卡在 1/4** 而不是更宽
     QCOMPARE(lanrdp::nv12ToArgb32Scaled(p, 240, 240, 240, 121, 121).size(), QSize(240, 240));
+}
+
+void TestColorConvert::scaledConversionParallelCoversEveryRow()
+{
+    // 输出面积刻意跨过并行阈值，确保走的是多线程分支。
+    // 源做上下两个色块：某一段目的行没被任何线程写过，就会落成未初始化内容，
+    // 与「上半红、下半蓝」的期望明显不同。
+    const int     W = 1920;
+    const int     H = 1080;
+    QVector<QRgb> pixels(W * H);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            pixels[y * W + x] = (y < H / 2) ? qRgb(220, 30, 30) : qRgb(30, 30, 220);
+
+    const QByteArray src = makeBgra(W, H, pixels);
+    const QByteArray nv12 = lanrdp::bgraToNv12(
+        reinterpret_cast<const uchar *>(src.constData()), W * 4, W, H);
+    QVERIFY(!nv12.isEmpty());
+
+    const QImage image = lanrdp::nv12ToArgb32Scaled(
+        reinterpret_cast<const uchar *>(nv12.constData()), W, W, H, 1000, 560);
+    QVERIFY(!image.isNull());
+    // 前提守卫：面积不够就不会走并行，那样这条用例会静悄悄地什么也没测到
+    QVERIFY2(image.width() * image.height() >= 200000, "输出面积太小，没有走并行分支");
+
+    for (int y = 0; y < image.height(); ++y) {
+        const QRgb c = image.pixel(image.width() / 2, y);
+        const QString at = QStringLiteral("第 %1 行").arg(y);
+        if (y < image.height() / 4) {
+            QVERIFY2(qRed(c) > 180 && qBlue(c) < 80, qPrintable(at + QStringLiteral("上半区颜色不对")));
+        } else if (y > image.height() * 3 / 4) {
+            QVERIFY2(qBlue(c) > 180 && qRed(c) < 80, qPrintable(at + QStringLiteral("下半区颜色不对")));
+        } else {
+            // 色块交界带允许混色，但绝不能是没写过的全黑
+            QVERIFY2(qRed(c) + qGreen(c) + qBlue(c) > 60, qPrintable(at + QStringLiteral("没有被写入")));
+        }
+    }
 }
 
 QTEST_GUILESS_MAIN(TestColorConvert)

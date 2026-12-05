@@ -13,8 +13,11 @@ struct AdaptiveParams
     int    maxBitrateBps = 8 * 1000 * 1000;  // 8 Mbps
     int    minFps        = 5;
     int    maxFps        = 30;
-    qint64 highWatermark = 2 * 1024 * 1024;  // 2 MB
-    qint64 lowWatermark  = 512 * 1024;       // 512 KB
+    // ⚠️ 这两个只是**默认基线**（测试与兜底构造用）。生产路径一律走
+    // deriveAdaptiveParams()：水位按「码率折算的时长」派生 —— 同一个固定字节数
+    // 在不同码率下代表的「对端落后几秒」差一个数量级（2 MB 在 12 Mbps 下是 1.3 s）。
+    qint64 highWatermark = 2 * 1024 * 1024;  // 2 MB（≈1.3 s @12 Mbps，仅基线）
+    qint64 lowWatermark  = 512 * 1024;       // 512 KB（迟滞 4:1）
 
     // 码率是否可调。裸帧路径没有 setBitrate —— 对它而言「降码率」是 no-op，
     // 若仍走降价分支就会白等若干个 tick 才轮到降帧率，故置 false 让
