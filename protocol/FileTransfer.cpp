@@ -151,6 +151,25 @@ std::optional<FileEnd> decodeFileEnd(const QByteArray &payload)
 }
 
 // ---------------------------------------------------------------------------
+// FILE_CANCEL（type=23）：发送端主动取消在途传输，接收端立刻丢掉半截文件
+// ---------------------------------------------------------------------------
+
+QByteArray encodeFileCancel(std::uint32_t transferId)
+{
+    QByteArray out;
+    out.reserve(static_cast<int>(kFileCancelSize));
+    le::appendU32(out, transferId);
+    return out;
+}
+
+std::optional<std::uint32_t> decodeFileCancel(const QByteArray &payload)
+{
+    if (static_cast<std::size_t>(payload.size()) != kFileCancelSize)
+        return std::nullopt;
+    return le::readU32(payload, 0);
+}
+
+// ---------------------------------------------------------------------------
 // 文件名处理
 // ---------------------------------------------------------------------------
 

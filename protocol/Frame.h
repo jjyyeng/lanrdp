@@ -18,9 +18,14 @@ constexpr std::uint16_t kMagic    = 0x4C52;
 // **v4 = 引入音频两帧**（AUDIO_CONFIG 17 / AUDIO_DATA 18，单向系统声音）。
 // **v5 = 多屏两帧**（SCREEN_LIST 19 / SCREEN_SELECT 20）。
 // **v6 = 剪贴板文件清单帧**（CLIPBOARD_FILES 21：一次复制里的文件名与个数）。
+// **v7 = 文本直送帧**（INPUT_TEXT 22：UTF-16 码元序列，被控端以 Unicode 注入，
+//        不依赖对方输入法；见 protocol/InputEvent.h 的 encodeInputText）
+//        与取消传输帧（FILE_CANCEL 23：发送端中止在途文件，接收端立刻清理半截文件）。
+// **v8 = 远端光标两帧**（CURSOR_POS 24 / CURSOR_SHAPE 25：被控端把鼠标指针的
+//        可见性 + 位置 + 形状发给控制端叠加绘制；见 protocol/Cursor.h）。
 // v1 的「客户端先发 sha256 摘要」流程已废弃且被拒（tryParse 对不上版本直接 Invalid）。
 // 单二进制双角色、两端同时更新 ⇒ 无兼容负担（同心跳帧：本就要求同版本）。
-constexpr std::uint8_t  kVersion  = 6;
+constexpr std::uint8_t  kVersion  = 8;
 
 // 帧头固定 8 字节：
 // Magic[2]='LR' | Version[1] | Type[1] | PayloadLen[4, little-endian]
@@ -41,6 +46,14 @@ constexpr std::size_t kHeaderSize = 8;
 // （`serialize()` 拒发、`Session::sendFrame` 丢帧并警告），不会悄悄截断成
 // 半帧 —— 截断只会让对端判流损坏然后断连，那种失败现场无从诊断。
 constexpr std::uint32_t kMaxPayloadLen = 32u * 1024u * 1024u;
+
+// 鉴权**前**的帧载荷上限。
+//
+// 握手阶段合法帧只有 0 / 32 / 64 字节（HANDSHAKE_REQ 空、CHALLENGE 32 B nonce、
+// RESPONSE 32 B 摘要），64 KiB 留足余量；而总上限 32 MiB × 8 条未认证连接 =
+// 256 MiB 常驻，是未认证对端零成本就能触发的内存占用。HostServer 在 Session
+// 建起时压到这个值，鉴权通过后放开回 kMaxPayloadLen。
+constexpr std::uint32_t kMaxPreAuthPayloadLen = 64u * 1024u;
 
 // 帧类型（值一经确定不再改变）
 //
@@ -76,6 +89,16 @@ enum class FrameType : std::uint8_t
     // 剪贴板文件（v6）：一次「复制文件」的清单，先于这批 FILE_* 到达。
     // 接收侧靠它知道「这几个文件属于同一批，凑齐后写进剪贴板」。
     ClipboardFiles     = 21,
+    // 文本直送（v7）：一段 UTF-16 码元序列，被控端用 KEYEVENTF_UNICODE 注入。
+    // 解决「对方输入法起不了字」：绕开 VK 映射与 IME，直接送字符。
+    InputText          = 22,
+    // 取消传输（v7）：发送端中止在途文件，载荷只有 transferId（4 B）。
+    // 接收端据此立刻删掉半截文件，不必干等无块超时。
+    FileCancel         = 23,
+    // 远端光标（v8）：位置/可见性 + 形状（ARGB32 预乘像素）。被控端 → 已鉴权控制端。
+    // 桌面复制位图不含指针，指针走独立旁路（见 protocol/Cursor.h）。
+    CursorPos          = 24,
+    CursorShape        = 25,
 };
 
 // 从字节流前端解析一帧的结果
@@ -106,8 +129,12 @@ struct Frame
     // `offset` 允许从 data 的中间开始解析（默认 0）。
     // Session 靠它在缓冲里推进下标而不拷贝前缀 —— 否则每帧都要 mid() 一份，
     // 小帧洪峰下退化为 O(n²)。*consumed 仍报「该帧自身总字节数」，不含 offset。
+    // `maxPayloadLen` 是本次解析允许的单帧载荷上限（默认协议总上限
+    // kMaxPayloadLen）。握手期间 Session 会传 kMaxPreAuthPayloadLen：超过即
+    // Invalid（等同流损坏，调用方断开），不让未认证连接声明一个 32 MiB 的帧。
     static ParseStatus tryParse(const QByteArray &data, Frame *out, qsizetype *consumed,
-                                qsizetype offset = 0);
+                                qsizetype offset = 0,
+                                std::uint32_t maxPayloadLen = kMaxPayloadLen);
 };
 
 } // namespace lanrdp

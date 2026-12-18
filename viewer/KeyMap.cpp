@@ -65,6 +65,27 @@ std::uint16_t qtKeyToVirtualKey(int qtKey, Qt::KeyboardModifiers mods)
     case Qt::Key_Comma:        return 0xBC;
     case Qt::Key_Period:       return 0xBE;
     case Qt::Key_Slash:        return 0xBF;
+    case Qt::Key_Help:         return 0x2F;  // VK_HELP
+    case Qt::Key_Menu:         return 0x5D;  // VK_APPS（右键菜单键）
+
+    // 媒体 / 音量 / 浏览器 / 启动键（VK 在 Win32 的 OEM 区，Qt 与 VK 不同值）
+    case Qt::Key_MediaNext:    return 0xB0;  // VK_MEDIA_NEXT_TRACK
+    case Qt::Key_MediaPrevious:return 0xB1;  // VK_MEDIA_PREV_TRACK
+    case Qt::Key_MediaStop:    return 0xB2;  // VK_MEDIA_STOP
+    case Qt::Key_MediaTogglePlayPause:
+    case Qt::Key_MediaPlay:
+    case Qt::Key_MediaPause:   return 0xB3;  // VK_MEDIA_PLAY_PAUSE（系统只有一个播放/暂停键）
+    case Qt::Key_VolumeMute:   return 0xAD;  // VK_VOLUME_MUTE
+    case Qt::Key_VolumeDown:   return 0xAE;  // VK_VOLUME_DOWN
+    case Qt::Key_VolumeUp:     return 0xAF;  // VK_VOLUME_UP
+    case Qt::Key_LaunchMail:   return 0xB4;  // VK_LAUNCH_MAIL
+    case Qt::Key_LaunchMedia:  return 0xB5;  // VK_LAUNCH_MEDIA_SELECT
+    case Qt::Key_Back:         return 0xA6;  // VK_BROWSER_BACK
+    case Qt::Key_Forward:      return 0xA7;  // VK_BROWSER_FORWARD
+    case Qt::Key_Refresh:      return 0xA8;  // VK_BROWSER_REFRESH
+    case Qt::Key_Stop:         return 0xA9;  // VK_BROWSER_STOP
+    case Qt::Key_Search:       return 0xAA;  // VK_BROWSER_SEARCH
+    case Qt::Key_Favorites:    return 0xAB;  // VK_BROWSER_FAVORITES
     default:                   break;
     }
 
@@ -77,7 +98,12 @@ std::uint16_t qtKeyToVirtualKey(int qtKey, Qt::KeyboardModifiers mods)
     if (qtKey >= Qt::Key_F1 && qtKey <= Qt::Key_F12)
         return static_cast<std::uint16_t>(0x70 + (qtKey - Qt::Key_F1));  // VK_F1..VK_F12
 
-    return 0;  // 暂不支持
+    if (qtKey >= Qt::Key_F13 && qtKey <= Qt::Key_F24)
+        return static_cast<std::uint16_t>(0x7C + (qtKey - Qt::Key_F13));  // VK_F13..VK_F24
+
+    // 还剩 IME 组字 / 未列出的特殊键：返回 0，由上层本地丢弃。
+    // 中文等需要组字的输入走「文本直送」（INPUT_TEXT 帧，见 protocol/InputEvent.h）。
+    return 0;
 }
 
 bool qtKeyIsExtended(int qtKey, Qt::KeyboardModifiers mods)
@@ -99,6 +125,27 @@ bool qtKeyIsExtended(int qtKey, Qt::KeyboardModifiers mods)
     case Qt::Key_Right:
     case Qt::Key_Down:
     case Qt::Key_Print:
+        return true;
+
+    // 媒体 / 音量 / 浏览器 / 启动 / 菜单键在 Win32 里都是 E0 前缀的扩展键。
+    case Qt::Key_MediaNext:
+    case Qt::Key_MediaPrevious:
+    case Qt::Key_MediaStop:
+    case Qt::Key_MediaTogglePlayPause:
+    case Qt::Key_MediaPlay:
+    case Qt::Key_MediaPause:
+    case Qt::Key_VolumeMute:
+    case Qt::Key_VolumeDown:
+    case Qt::Key_VolumeUp:
+    case Qt::Key_LaunchMail:
+    case Qt::Key_LaunchMedia:
+    case Qt::Key_Back:
+    case Qt::Key_Forward:
+    case Qt::Key_Refresh:
+    case Qt::Key_Stop:
+    case Qt::Key_Search:
+    case Qt::Key_Favorites:
+    case Qt::Key_Menu:
         return true;
     default:
         return false;

@@ -128,14 +128,14 @@ void AuthServer::attach(Session *session)
             // 口令正确，但容量等接受条件不满足时也按拒绝处理（在回 OK 之前判定）。
             if (acceptGuard_ && !acceptGuard_()) {
                 session_->sendFrame(static_cast<std::uint8_t>(FrameType::HandshakeDeny));
-                emit rejected(session_);
+                emit rejected(session_, RejectReason::Capacity);
                 return;
             }
             session_->sendFrame(static_cast<std::uint8_t>(FrameType::HandshakeOk));
             emit authenticated(session_);
         } else {
             session_->sendFrame(static_cast<std::uint8_t>(FrameType::HandshakeDeny));
-            emit rejected(session_);
+            emit rejected(session_, RejectReason::Password);
         }
     });
 }

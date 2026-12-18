@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol/AudioChunk.h"
+#include "protocol/Cursor.h"
 #include "protocol/Frame.h"
 #include "protocol/InputEvent.h"
 #include "protocol/ScreenControl.h"
@@ -95,6 +96,16 @@ public:
     // 必须落到明面上，否则用户只看到按钮没反应）。
     bool sendClipboardFiles(const QStringList &paths);
 
+    // 取消本端正在发送的文件：中止在途那份（对端随即收到 FILE_CANCEL 立刻清理半截文件）
+    // 并清空这批队列。没在发送时什么也不做。
+    void cancelFileSend();
+
+    // 本端是否正在往外发送文件（队列里有在途那份）。
+    bool sendingFiles() const;
+
+    // 发送速率上限（字节/秒，0 = 不限；对在途传输立即生效）。
+    void setSendRateLimitBytesPerSecond(quint64 bytesPerSec);
+
     // **下一次**文件传输会用的 id。取值从随机数起步、每次递增 —— 它只保证
     // 「同一连接内不重复」，不保证全局唯一（接收侧已按来源隔离，不再依赖这点）。
     // 暴露出来是为了让「下一笔是几号」可被日志与测试观察到。
@@ -109,6 +120,13 @@ public:
     // force=true 时忽略全局键鼠开关（命令行自测用）。
     void sendInput(const InputEvent &event, bool force = false);
 
+    // 发送一段文字（文本直送，协议 v7 INPUT_TEXT）：被控端按 UTF-16 码元直接注入，
+    // 不经过对方输入法，中文 / 符号 / 任意 Unicode 都能进。
+    // 前置条件与 sendInput 一致：已握手、键鼠总开关打开、持有操作权。
+    // 未持操作权时先申请令牌并返回 false（不丢字：调用方保留输入让用户重试）；
+    // 空串 / 超过 kMaxInputTextUnits / 未就绪同样返回 false。
+    bool sendText(const QString &text);
+
     void requestToken();  // 幂等：已有在途请求不再发（防刷屏）
     void releaseToken();  // 主动释放（会通知对端）
 
@@ -116,7 +134,7 @@ public:
     bool ready() const { return ready_; }               // 已握手
     bool connected() const { return session_ != nullptr; }  // 已建会话对象（可能仍在连 / 已连失败）
     bool hasToken() const { return hasToken_; }
-    bool canRequestToken() const { return !tokenRequested_; }
+    bool canRequestToken() const { return !tokenRequested_ && !tokenCooldownActive(); }
     bool reconnectPending() const;
     Session *session() const { return session_; }
 
@@ -193,6 +211,16 @@ public:
     void setReconnectBaseDelayMs(int ms) { reconnectBaseDelayMs_ = ms; }
     int  reconnectBaseDelayMs() const { return reconnectBaseDelayMs_; }
 
+    // 连续自动重连上限（默认 20 次；0 = 不限制）。到顶后停止自动重连并提示
+    // 用户点【重连】（connectTo 会把计数清零重新计）。
+    void setMaxReconnectAttempts(int max) { maxReconnectAttempts_ = max; }
+    int  maxReconnectAttempts() const { return maxReconnectAttempts_; }
+
+    // 令牌申请被拒后的冷却时长（默认 300 ms；0 = 不冷却）。冷却期间未持令牌的
+    // 输入事件不再重发 TokenReq —— 否则一次按键就能刷出「申请→拒→再申请」风暴。
+    void setTokenRetryCooldownMs(int ms) { tokenRetryCooldownMs_ = ms; }
+    int  tokenRetryCooldownMs() const { return tokenRetryCooldownMs_; }
+
     // ---- 连接参数与收帧统计（给状态栏显示）----
     QString host() const { return lastHost_; }
     quint16 port() const { return lastPort_; }
@@ -229,6 +257,13 @@ signals:
     void connectionLost();                      // 连接断开 → 上层复位界面
     void inputSent(int kind);                   // 成功发出一帧输入
 
+    // ---- 远端光标（协议 v8）----
+    // 位置 / 尺寸都归一化到被抓显示器（0..65535，与输入坐标同口径）。
+    // 形状是 ARGB32 预乘像素（见 protocol/Cursor.h），上层交 ScreenRenderer 叠加绘制。
+    void cursorPosChanged(bool visible, quint16 nx, quint16 ny);
+    void cursorShapeChanged(const lanrdp::CursorShape &shape);
+    void cursorReset();                         // 连接拆除：收起这一格的光标叠层
+
     // 文件发送进度（封装 FileSender，不把 FileSender 暴露给 app）
     void fileStarted(const QString &fileName, quint64 totalSize);
     void fileProgress(quint64 sent, quint64 total);
@@ -251,6 +286,11 @@ private:
     void ensureFileReceiver();             // 惰性建接收器（落盘目录固定取自 receiveDir_）
     void scheduleReconnect();
     void onSocketDisconnected();
+    bool tokenCooldownActive() const
+    {
+        return tokenRetryCooldown_.isValid() && tokenRetryCooldownMs_ > 0
+               && tokenRetryCooldown_.elapsed() < tokenRetryCooldownMs_;
+    }
 
     Session      *session_    = nullptr;
     AuthClient   *authClient_ = nullptr;
@@ -270,6 +310,8 @@ private:
 
     bool hasToken_               = false;
     bool tokenRequested_         = false;
+    int  tokenRetryCooldownMs_   = 300;
+    QElapsedTimer tokenRetryCooldown_;   // 被拒后冷却计时（见 tokenCooldownActive）
     bool ready_                  = false;
     bool handshakeReported_      = false;  // 本次尝试是否已结算（旧 socket 迟到的错误不再冒泡）
     // 解码器打开失败的**连续次数**。不设一次性闩锁 —— 瞬态失败（如系统临时无
@@ -300,6 +342,7 @@ private:
     QString lastPassword_;
     int     reconnectAttempt_ = 0;
     int     reconnectBaseDelayMs_ = 1000;  // 退避基准（1 → 2 → 4 … s，测试可压到毫秒）
+    int     maxReconnectAttempts_ = 20;    // 连续自动重连上限（0 = 不限）
     QElapsedTimer attemptTimer_;  // 本次连接尝试已过去多久（判「连上却没握手」用）
 
     quint64 rxFrames_ = 0;

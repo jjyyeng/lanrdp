@@ -28,6 +28,8 @@ private slots:
     void twoConnectionsTransferConcurrently();
     // 中途断链：不得把半截文件当成品留在磁盘上，也不得判成功
     void midTransferDisconnectLeavesNoPartialFile();
+    // F-8 取消：发送端 cancel ⇒ 接收端靠 FILE_CANCEL 立刻清理，不等 30 s 超时
+    void cancelMidTransferCleansReceiverImmediately();
 };
 
 namespace {
@@ -347,6 +349,50 @@ void TestFileTransferE2E::midTransferDisconnectLeavesNoPartialFile()
     // ② 磁盘上不得留下半截文件 —— 这条是本用例的核心
     QTRY_COMPARE_WITH_TIMEOUT(dir.entryList(QDir::Files).size(), 0, 15000);
     QVERIFY2(dir.entryList(QDir::Files).isEmpty(), "中途断链后不该留下骗人的半截文件");
+}
+
+void TestFileTransferE2E::cancelMidTransferCleansReceiverImmediately()
+{
+    QTemporaryDir sendDir;
+    QTemporaryDir recvDir;
+    QVERIFY(sendDir.isValid() && recvDir.isValid());
+
+    const QByteArray content = makeContent(8 * 1024 * 1024 + 999);
+    const QString    path    = writeTempFile(sendDir, QStringLiteral("cancelled.bin"), content);
+    QVERIFY(!path.isEmpty());
+
+    Pair pair;
+    QVERIFY(setup(&pair, recvDir.path()));
+
+    lanrdp::FileSender sender(pair.senderSide.get());
+    Result             senderResult;
+    QObject::connect(&sender, &lanrdp::FileSender::finished, &sender,
+                     [&senderResult](bool ok, const QString &p, const QString &message) {
+                         senderResult.count += 1;
+                         senderResult.ok      = ok;
+                         senderResult.path    = p;
+                         senderResult.message = message;
+                     });
+
+    QVERIFY(sender.start(path, 33));
+    const QDir recv(recvDir.path());
+    QTRY_VERIFY_WITH_TIMEOUT(!recv.entryList(QDir::Files).isEmpty(), 15000);
+
+    sender.cancel();
+
+    QCOMPARE(senderResult.count, 1);
+    QVERIFY(!senderResult.ok);
+    QCOMPARE(senderResult.message, QStringLiteral("已取消发送"));
+
+    // 接收端必须**立刻**收场（5 s 内），而不是等默认 30 s 无块超时
+    QTRY_COMPARE_WITH_TIMEOUT(pair.result.count, 1, 5000);
+    QVERIFY2(!pair.result.ok, "取消不该被当作接收成功");
+    QVERIFY2(pair.result.message.contains(QStringLiteral("对方取消了发送")),
+             qPrintable(pair.result.message));
+
+    // 半截文件已删
+    QTRY_COMPARE_WITH_TIMEOUT(recv.entryList(QDir::Files).size(), 0, 5000);
+    QVERIFY2(recv.entryList(QDir::Files).isEmpty(), "取消后半截文件必须清理干净");
 }
 
 QTEST_GUILESS_MAIN(TestFileTransferE2E)

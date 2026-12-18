@@ -50,6 +50,14 @@ class AuthServer : public QObject
     Q_OBJECT
 
 public:
+    // 拒绝原因：显式传给上层，不再让上层靠「池子现在满没满」反推 ——
+    // 满员那一刻来一条错口令会被误判成容量拒绝，从而不记入失败退避。
+    enum class RejectReason
+    {
+        Password,   // 口令比对失败
+        Capacity,   // 口令正确，但容量等接受条件不满足（满员）
+    };
+
     explicit AuthServer(QString password, QObject *parent = nullptr);
 
     void attach(Session *session);
@@ -68,7 +76,7 @@ public:
 
 signals:
     void authenticated(lanrdp::Session *session);
-    void rejected(lanrdp::Session *session);
+    void rejected(lanrdp::Session *session, lanrdp::AuthServer::RejectReason reason);
 
 private:
     // 生成新 nonce 并发出 CHALLENGE。只在 nonce_ 为空时被调用 ——

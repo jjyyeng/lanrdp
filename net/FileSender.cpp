@@ -10,6 +10,7 @@
 #include <QMetaObject>
 #include <QTcpSocket>
 
+#include <cmath>
 #include <utility>
 
 namespace lanrdp {
@@ -28,6 +29,8 @@ FileSender::FileSender(Session *session, QObject *parent)
     : QObject(parent)
     , session_(session)
 {
+    rateTimer_.setSingleShot(true);
+    connect(&rateTimer_, &QTimer::timeout, this, &FileSender::pump);
 }
 
 FileSender::~FileSender() = default;
@@ -86,6 +89,9 @@ bool FileSender::start(const QString &path, std::uint32_t transferId)
     hash_       = std::make_unique<QCryptographicHash>(QCryptographicHash::Sha256);
     state_      = State::Sending;
     scheduled_  = false;
+    credit_     = 0.0;
+    rateTimer_.stop();
+    rateClock_.start();
 
     ensureConnections();
 
@@ -106,11 +112,58 @@ bool FileSender::start(const QString &path, std::uint32_t transferId)
     return true;
 }
 
+void FileSender::sendCancelFrame()
+{
+    if (!session_ || !session_->socket())
+        return;
+    if (session_->socket()->state() != QAbstractSocket::ConnectedState)
+        return;
+    session_->sendFrame(static_cast<quint8>(FrameType::FileCancel),
+                        encodeFileCancel(transferId_));
+}
+
 void FileSender::abort()
 {
     if (state_ != State::Sending)
         return;
+    // 连接还活着就说一声取消，对端不用等到无块超时才发现（连接已断时无意义，跳过）。
+    sendCancelFrame();
     conclude(false, QStringLiteral("发送被中止"));
+}
+
+void FileSender::cancel()
+{
+    if (state_ != State::Sending)
+        return;
+    sendCancelFrame();
+    conclude(false, QStringLiteral("已取消发送"));
+}
+
+void FileSender::setRateLimitBytesPerSecond(quint64 bytesPerSec)
+{
+    if (rateBytesPerSec_ == bytesPerSec)
+        return;
+    rateBytesPerSec_ = bytesPerSec;
+    credit_          = 0.0;
+    rateClock_.restart();
+    rateTimer_.stop();
+    // 在途传输立刻按新速率走：此前若正在等旧速率的定时器，停掉重排。
+    if (state_ == State::Sending)
+        pump();
+}
+
+void FileSender::refillCredit()
+{
+    if (!rateClock_.isValid()) {
+        rateClock_.start();
+        return;
+    }
+    const qint64 ns = rateClock_.nsecsElapsed();
+    rateClock_.restart();
+    if (ns <= 0)
+        return;
+    const double add = double(ns) * 1e-9 * double(rateBytesPerSec_);
+    credit_ = qMin<double>(double(kFileChunkSize), credit_ + add);
 }
 
 void FileSender::pump()
@@ -128,6 +181,18 @@ void FileSender::pump()
     qint64 budget = kPumpBudgetBytes;
 
     while (budget > 0 && socket->bytesToWrite() < kWriteHighWater) {
+        // 限速：额度为负 = 上一块提前透支了，等到时间把账还清再来。
+        // 用单发定时器等待而不是自旋让出事件循环 —— 低速限速（几百 KB/s）
+        // 每块要等上百毫秒，空转会把 GUI 线程占满。
+        if (rateBytesPerSec_ > 0) {
+            refillCredit();
+            if (credit_ < 0.0) {
+                const double waitMs = (-credit_ * 1000.0) / double(rateBytesPerSec_);
+                rateTimer_.start(qMax(1, int(std::ceil(waitMs))));
+                return;
+            }
+        }
+
         const QByteArray block = file_->read(kFileChunkSize);
         if (block.isEmpty()) {
             // 读空**不**等于「正常读完」。
@@ -179,6 +244,8 @@ void FileSender::pump()
         hash_->addData(block);
         sent_ += static_cast<quint64>(block.size());
         budget -= block.size();
+        if (rateBytesPerSec_ > 0)
+            credit_ -= double(block.size());
 
         emit progress(sent_, totalSize_);
     }
@@ -204,6 +271,8 @@ void FileSender::conclude(bool ok, const QString &message)
     state_      = State::Idle;
     scheduled_  = false;
     transferId_ = 0;
+    rateTimer_.stop();
+    rateClock_.invalidate();
 
     if (file_) {
         file_->close();

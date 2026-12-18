@@ -333,6 +333,9 @@ void HostServer::onNewConnection()
         }
 
         Session *session = new Session(socket, this);
+        // 握手期间只许小帧：未认证连接不该能按 32 MiB 声明把接收缓冲撑起来。
+        // 鉴权通过后在 authenticated 回调里放开回协议总上限。
+        session->setMaxIncomingPayload(kMaxPreAuthPayloadLen);
         pendingAuth_.append(session);
 
         // 每个 Session 配一个握手器；握手器随 Session 一起销毁。
@@ -348,6 +351,8 @@ void HostServer::onNewConnection()
         connect(auth, &AuthServer::authenticated, this, [this](Session *s) {
             // 握手已出结论：不再算「未认证」，腾出 pending 名额。
             pendingAuth_.removeAll(s);
+            // 握手阶段的小帧限制到此为止：之后是正常的画面 / 文件 / 音频帧。
+            s->setMaxIncomingPayload(kMaxPayloadLen);
             // 认证成功即清零该来源的失败计数（同 IP 的下一次尝试不再受罚）。
             backoff_.noteSuccess(s->socket() ? sourceIpKey(s->socket()->peerAddress())
                                              : QString());
@@ -359,11 +364,12 @@ void HostServer::onNewConnection()
             emit clientAuthenticated(s);
         });
 
-        connect(auth, &AuthServer::rejected, this, [this](Session *s) {
-            // 只有「口令比对失败」才记账。满员被拒（acceptGuard_ 返回 false）
-            // 同样会走 rejected 信号 —— 靠「池子还没满」反推它是不是容量拒绝。
-            const bool capacityReject = sessions_.size() >= maxClients_;
-            if (!capacityReject && s->socket())
+        connect(auth, &AuthServer::rejected, this,
+                [this](Session *s, AuthServer::RejectReason reason) {
+            // 只有「口令比对失败」才记账。满员被拒的原因现在由 AuthServer 显式告知
+            // （acceptGuard 返回 false → Capacity），不再靠「池子还没满」反推 ——
+            // 满员时来的错口令以前会被误判成容量拒绝，一笔失败都不记。
+            if (reason == AuthServer::RejectReason::Password && s->socket())
                 backoff_.noteFailure(sourceIpKey(s->socket()->peerAddress()),
                                      QDateTime::currentMSecsSinceEpoch());
             emit clientRejected(s);

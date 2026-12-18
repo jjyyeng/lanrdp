@@ -43,7 +43,7 @@ QByteArray Frame::serialize() const
 }
 
 ParseStatus Frame::tryParse(const QByteArray &data, Frame *out, qsizetype *consumed,
-                            qsizetype offset)
+                            qsizetype offset, std::uint32_t maxPayloadLen)
 {
     if (offset < 0 || offset > data.size())
         return ParseStatus::Invalid;
@@ -72,7 +72,7 @@ ParseStatus Frame::tryParse(const QByteArray &data, Frame *out, qsizetype *consu
 
     // 荒唐长度一律判 Invalid（= 流已损坏，调用方清缓冲 + 断开），
     // 绝不放它进入 Incomplete —— 否则未认证对端可用一个假头让缓冲无限增长。
-    if (len > kMaxPayloadLen)
+    if (len > maxPayloadLen)
         return ParseStatus::Invalid;
 
     const qsizetype total = static_cast<qsizetype>(kHeaderSize) + static_cast<qsizetype>(len);

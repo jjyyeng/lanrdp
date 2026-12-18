@@ -579,6 +579,20 @@ void drawGlyph(QPainter &p, Shape shape, const QColor &color)
         return;
     }
 
+    if (shape == Shape::Text) {
+        // 输入框 + 字母 T：24 网格内留 2 格边距，18px 下仍能辨出「文字」。
+        QPainterPath box;
+        box.addRoundedRect(QRectF(2.5, 5.0, 19.0, 14.0), 2.5, 2.5);
+        p.drawPath(box);
+        QPainterPath t;
+        t.moveTo(8.0, 9.5);
+        t.lineTo(16.0, 9.5);
+        t.moveTo(12.0, 9.5);
+        t.lineTo(12.0, 15.5);
+        p.drawPath(t);
+        return;
+    }
+
     if (shape == Shape::Maximize || shape == Shape::Restore) {
         p.drawPath(diagArrowPath(shape, /*heads=*/false));
         p.setBrush(color);

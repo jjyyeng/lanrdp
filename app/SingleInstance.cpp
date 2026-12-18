@@ -22,6 +22,11 @@ QString SingleInstanceGuard::key() const
     return key_;
 }
 
+QLocalServer::SocketOptions SingleInstanceGuard::socketOptions() const
+{
+    return server_ ? server_->socketOptions() : QLocalServer::NoOptions;
+}
+
 bool SingleInstanceGuard::listen(const QString &key)
 {
     // 重复调用先收掉旧监听：一个 guard 只对应一条管道。否则旧对象仍在听同一个
@@ -36,6 +41,10 @@ bool SingleInstanceGuard::listen(const QString &key)
     QLocalServer::removeServer(key);
 
     server_ = new QLocalServer(this);
+    // 显式限制为同用户：不设时用的是平台默认 DACL（Windows 下为创建进程
+    // 令牌的默认 DACL，管理员组等仍可访问）。Qt 文档：同用户的非提权进程
+    // 仍可连上提权进程建的管道，不影响「提权实例 + 普通实例」互叫。
+    server_->setSocketOptions(QLocalServer::UserAccessOption);
     if (!server_->listen(key)) {
         // 建不起来（名字被占、权限不够）：fail-open —— 放手照常启动。
         server_->deleteLater();

@@ -3,7 +3,7 @@
 #include <QObject>
 #include <QString>
 
-class QLocalServer;
+#include <QLocalServer>
 
 namespace lanrdp {
 
@@ -52,6 +52,11 @@ public:
     static bool notifyRunning(const QString &key);
 
     QString key() const;
+
+    // 当前监听套接字的访问选项（未监听时 NoOptions）。
+    // 单独暴露是为了让测试钉住「必须显式限制为同用户」：删掉 setSocketOptions
+    // 的后果是悄悄退回平台默认 ACL，界面与普通用例都无感。
+    QLocalServer::SocketOptions socketOptions() const;
 
 signals:
     // 有别的实例连上来了（连上即唤醒，不传数据 —— 见实现里的说明）。

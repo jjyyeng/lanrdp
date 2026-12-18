@@ -4,6 +4,7 @@
 
 #include <QRect>
 #include <QSet>
+#include <QVector>
 
 #include <cstdint>
 
@@ -67,6 +68,27 @@ bool applyInjection(const InjectPlan &plan);
 
 // 便捷组合：翻译 + 提交。
 bool injectEvent(const InputEvent &event, const QRect &monitorRect, const QRect &virtualDesktop);
+
+// ---- 文本直送 ----
+//
+// 把一段文字拆成「按键针」序列：每个 UTF-16 码元一按一抬（down → up），
+// 顺序与 QString::utf16() 一致（代理对的两个码元各自成对，不合并）。
+// 抽成纯函数是为了能单测码元顺序，而不必真往系统灌 Unicode 针。
+struct TextStroke
+{
+    std::uint16_t codeUnit = 0;
+    bool          keyUp    = false;
+};
+
+QVector<TextStroke> textStrokes(const QString &text);
+
+// 用 `SendInput(KEYEVENTF_UNICODE)` 把文字直接注入当前焦点窗口：
+// **不经过键盘布局与输入法**，所以中文 / 符号 / 任意 Unicode 都能进。
+// 与 `injectEvent` 的 VK 路径互补：那边受对方输入法状态影响，这边不受。
+// 空串返回 true（不发针）；任一批提交被拦（UIPI）返回 false。
+// 必须持令牌才能调用 —— 门控在 HostController。
+// ⚠️ 可从任意线程调用：SendInput 无线程亲和性。
+bool injectText(const QString &text);
 
 // 把左/右/中三个鼠标键**各松开一针**（不移动光标）。
 //

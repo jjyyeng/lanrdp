@@ -6,6 +6,7 @@
 #include "host/ScreenCapturer.h"
 #include "host/ScreenStreamer.h"
 #include "net/Session.h"
+#include "protocol/Cursor.h"
 #include "protocol/Frame.h"
 #include "protocol/H264Frame.h"
 #include "protocol/ScreenFrame.h"
@@ -59,6 +60,11 @@ private slots:
 
     // 隐私遮挡：暂停期间不抓不发，恢复必须强制 IDR
     void pauseStopsFramesAndResumeForcesKeyframe();
+
+    // 远端光标（v8）：位置 / 形状是状态帧，只在变化时广播；新目标补发；暂停收起
+    void cursorStateBroadcastOnlyWhenChanged();
+    void pauseHidesCursorAndResumeResends();
+    void newTargetGetsCurrentCursorState();
 };
 
 namespace {
@@ -85,6 +91,52 @@ QTcpSocket *makeLoopbackServerSide(QTcpServer *server, QTcpSocket *client)
     if (!server->waitForNewConnection(3000))
         return nullptr;
     return server->nextPendingConnection();
+}
+
+struct CursorTally
+{
+    int     pos        = 0;
+    int     shape      = 0;
+    int     bad        = 0;
+    bool    lastVisible = false;
+    quint16 lastNx      = 0;
+    quint16 lastNy      = 0;
+    quint16 lastNormW   = 0;
+    quint16 lastNormH   = 0;
+};
+
+// 解析流里的光标帧（其余帧跳过）：用于断言「只发一次 / 何时重发」。
+CursorTally tallyCursorFrames(const QByteArray &bytes)
+{
+    CursorTally  t;
+    QByteArray   copy = bytes;
+    qsizetype    consumed = 0;
+    lanrdp::Frame frame;
+    while (lanrdp::Frame::tryParse(copy, &frame, &consumed) == lanrdp::ParseStatus::Ok) {
+        if (frame.type == static_cast<quint8>(lanrdp::FrameType::CursorPos)) {
+            const auto pos = lanrdp::decodeCursorPos(frame.payload);
+            if (pos) {
+                ++t.pos;
+                t.lastVisible = pos->visible;
+                t.lastNx      = pos->nx;
+                t.lastNy      = pos->ny;
+            } else {
+                ++t.bad;
+            }
+        } else if (frame.type == static_cast<quint8>(lanrdp::FrameType::CursorShape)) {
+            const auto shape = lanrdp::decodeCursorShape(frame.payload);
+            if (shape) {
+                ++t.shape;
+                t.lastNormW = shape->normW;
+                t.lastNormH = shape->normH;
+            } else {
+                ++t.bad;
+            }
+        }
+        copy.remove(0, consumed);
+        consumed = 0;
+    }
+    return t;
 }
 
 } // namespace
@@ -1047,6 +1099,213 @@ void TestStreamer::pauseStopsFramesAndResumeForcesKeyframe()
     QVERIFY2(streamer.keyframeRequested(),
              "恢复后必须强制 IDR，否则控制端要花屏到下一个自然关键帧");
     QTRY_VERIFY_WITH_TIMEOUT(streamer.framesSent() > framesAtPause, 5000);
+
+    streamer.stop();
+}
+
+void TestStreamer::cursorStateBroadcastOnlyWhenChanged()
+{
+    QTcpServer  server;
+    QTcpSocket  client;
+    QTcpSocket *serverSide = makeLoopbackServerSide(&server, &client);
+    QVERIFY(serverSide != nullptr);
+    lanrdp::Session session(serverSide);
+
+    QByteArray received;
+    QObject::connect(&client, &QTcpSocket::readyRead,
+                     [&received, &client]() { received.append(client.readAll()); });
+
+    lanrdp::CursorSnapshot snap;
+    snap.valid        = true;
+    snap.visible      = true;
+    snap.nx           = 1000;
+    snap.ny           = 2000;
+    snap.shapeRev     = 1;
+    snap.shape.width  = 2;
+    snap.shape.height = 2;
+    snap.shape.normW  = 1000;
+    snap.shape.normH  = 2000;
+    snap.shape.pixels = QByteArray(2 * 2 * 4, char(0x40));
+
+    lanrdp::ScreenStreamer streamer;
+    streamer.setSource([](QImage *out) {
+        *out = makeImage(32, 24);
+        return lanrdp::CaptureStatus::Ok;
+    });
+    streamer.setCursorSource([&snap](lanrdp::CursorSnapshot *out) {
+        *out = snap;
+        return true;
+    });
+    streamer.setIntervalMs(10);
+    streamer.addTarget(&session);
+    streamer.start();
+
+    QTRY_VERIFY_WITH_TIMEOUT(tallyCursorFrames(received).pos >= 1
+                                 && tallyCursorFrames(received).shape >= 1, 5000);
+    // 状态没变时后续各拍不得重复发（像素数据 KiB 级，每拍重发白烧带宽）
+    QTest::qWait(80);
+    CursorTally t = tallyCursorFrames(received);
+    QCOMPARE(t.bad, 0);
+    QCOMPARE(t.pos, 1);
+    QCOMPARE(t.shape, 1);
+    QCOMPARE(t.lastVisible, true);
+    QCOMPARE(t.lastNx, quint16(1000));
+    QCOMPARE(t.lastNy, quint16(2000));
+    QCOMPARE(t.lastNormW, quint16(1000));
+    QCOMPARE(t.lastNormH, quint16(2000));
+
+    // 位置变化触发一帧新的 CURSOR_POS；形状版本变化触发一帧新的 CURSOR_SHAPE
+    snap.nx           = 3000;
+    snap.ny           = 4000;
+    snap.shapeRev     = 2;
+    snap.shape.normW  = 1500;
+    snap.shape.normH  = 2500;
+    QTRY_VERIFY_WITH_TIMEOUT(tallyCursorFrames(received).pos >= 2
+                                 && tallyCursorFrames(received).shape >= 2, 5000);
+    QTest::qWait(60);
+    t = tallyCursorFrames(received);
+    QCOMPARE(t.pos, 2);
+    QCOMPARE(t.shape, 2);
+    QCOMPARE(t.lastNx, quint16(3000));
+    QCOMPARE(t.lastNy, quint16(4000));
+    QCOMPARE(t.lastNormW, quint16(1500));
+    QCOMPARE(t.lastNormH, quint16(2500));
+
+    streamer.stop();
+}
+
+void TestStreamer::pauseHidesCursorAndResumeResends()
+{
+    QTcpServer  server;
+    QTcpSocket  client;
+    QTcpSocket *serverSide = makeLoopbackServerSide(&server, &client);
+    QVERIFY(serverSide != nullptr);
+    lanrdp::Session session(serverSide);
+
+    QByteArray received;
+    QObject::connect(&client, &QTcpSocket::readyRead,
+                     [&received, &client]() { received.append(client.readAll()); });
+
+    lanrdp::CursorSnapshot snap;
+    snap.valid        = true;
+    snap.visible      = true;
+    snap.nx           = 500;
+    snap.ny           = 600;
+    snap.shapeRev     = 1;
+    snap.shape.width  = 2;
+    snap.shape.height = 2;
+    snap.shape.normW  = 1000;
+    snap.shape.normH  = 1000;
+    snap.shape.pixels = QByteArray(2 * 2 * 4, char(0x20));
+
+    lanrdp::ScreenStreamer streamer;
+    streamer.setSource([](QImage *out) {
+        *out = makeImage(32, 24);
+        return lanrdp::CaptureStatus::Ok;
+    });
+    streamer.setCursorSource([&snap](lanrdp::CursorSnapshot *out) {
+        *out = snap;
+        return true;
+    });
+    streamer.setIntervalMs(10);
+    streamer.addTarget(&session);
+    streamer.start();
+
+    QTRY_VERIFY_WITH_TIMEOUT(tallyCursorFrames(received).pos >= 1, 5000);
+
+    // 遮挡暂停：立即发一帧「不可见」收起对端光标，暂停期间不再抓也不发
+    const int mark = int(received.size());
+    streamer.setPaused(true);
+    QTRY_VERIFY_WITH_TIMEOUT(tallyCursorFrames(received.mid(mark)).pos >= 1, 3000);
+    CursorTally t = tallyCursorFrames(received.mid(mark));
+    QCOMPARE(t.bad, 0);
+    QCOMPARE(t.pos, 1);
+    QCOMPARE(t.shape, 0);
+    QCOMPARE(t.lastVisible, false);
+    QTest::qWait(80);
+    t = tallyCursorFrames(received.mid(mark));
+    QCOMPARE(t.pos, 1);
+    QCOMPARE(t.shape, 0);
+
+    // 恢复后重新补发当前形状 + 位置（重置后已广播状态不再作数）
+    const int resumeMark = int(received.size());
+    streamer.setPaused(false);
+    QTRY_VERIFY_WITH_TIMEOUT(tallyCursorFrames(received.mid(resumeMark)).pos >= 1
+                                 && tallyCursorFrames(received.mid(resumeMark)).shape >= 1,
+                             5000);
+    t = tallyCursorFrames(received.mid(resumeMark));
+    QCOMPARE(t.bad, 0);
+    QVERIFY(t.lastVisible);
+    QCOMPARE(t.lastNx, quint16(500));
+    QCOMPARE(t.lastNy, quint16(600));
+    QCOMPARE(t.lastNormW, quint16(1000));
+
+    streamer.stop();
+}
+
+void TestStreamer::newTargetGetsCurrentCursorState()
+{
+    QTcpServer  serverA;
+    QTcpSocket  clientA;
+    QTcpSocket *serverSideA = makeLoopbackServerSide(&serverA, &clientA);
+    QTcpServer  serverB;
+    QTcpSocket  clientB;
+    QTcpSocket *serverSideB = makeLoopbackServerSide(&serverB, &clientB);
+    QVERIFY(serverSideA != nullptr);
+    QVERIFY(serverSideB != nullptr);
+
+    lanrdp::Session sessionA(serverSideA);
+    lanrdp::Session sessionB(serverSideB);
+
+    QByteArray receivedA;
+    QByteArray receivedB;
+    QObject::connect(&clientA, &QTcpSocket::readyRead,
+                     [&receivedA, &clientA]() { receivedA.append(clientA.readAll()); });
+    QObject::connect(&clientB, &QTcpSocket::readyRead,
+                     [&receivedB, &clientB]() { receivedB.append(clientB.readAll()); });
+
+    lanrdp::CursorSnapshot snap;
+    snap.valid        = true;
+    snap.visible      = true;
+    snap.nx           = 700;
+    snap.ny           = 800;
+    snap.shapeRev     = 1;
+    snap.shape.width  = 2;
+    snap.shape.height = 2;
+    snap.shape.normW  = 1200;
+    snap.shape.normH  = 1300;
+    snap.shape.pixels = QByteArray(2 * 2 * 4, char(0x30));
+
+    lanrdp::ScreenStreamer streamer;
+    streamer.setSource([](QImage *out) {
+        *out = makeImage(32, 24);
+        return lanrdp::CaptureStatus::Ok;
+    });
+    streamer.setCursorSource([&snap](lanrdp::CursorSnapshot *out) {
+        *out = snap;
+        return true;
+    });
+    streamer.setIntervalMs(10);
+    streamer.addTarget(&sessionA);
+    streamer.start();
+
+    QTRY_VERIFY_WITH_TIMEOUT(tallyCursorFrames(receivedA).pos >= 1
+                                 && tallyCursorFrames(receivedA).shape >= 1, 5000);
+
+    // 桌面静止 + 指针不动时新观众也要立刻看到当前光标（补发缓存形状 + 位置）
+    streamer.addTarget(&sessionB);
+    QTRY_VERIFY_WITH_TIMEOUT(tallyCursorFrames(receivedB).pos >= 1
+                                 && tallyCursorFrames(receivedB).shape >= 1, 5000);
+    const CursorTally t = tallyCursorFrames(receivedB);
+    QCOMPARE(t.bad, 0);
+    QVERIFY(t.lastVisible);
+    QCOMPARE(t.lastNx, quint16(700));
+    QCOMPARE(t.lastNy, quint16(800));
+    QCOMPARE(t.lastNormW, quint16(1200));
+    QCOMPARE(t.lastNormH, quint16(1300));
+    // 老观众不该因为新观众接入又收到一遍
+    QCOMPARE(tallyCursorFrames(receivedA).pos, 1);
+    QCOMPARE(tallyCursorFrames(receivedA).shape, 1);
 
     streamer.stop();
 }

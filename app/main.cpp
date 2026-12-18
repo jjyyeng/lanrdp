@@ -1,5 +1,6 @@
 #include "app/CliArgs.h"
 #include "app/MainWindow.h"
+#include "app/PasswordPolicy.h"
 #include "app/SessionStore.h"
 #include "app/SingleInstance.h"
 #include "ui/Theme.h"
@@ -82,7 +83,21 @@ int main(int argc, char *argv[])
     const quint16 sendNy         = opt.sendNy;
     const quint16 localNx        = opt.localNx;
     const quint16 localNy        = opt.localNy;
-    const QString password       = opt.password;
+    QString password = opt.password;
+    if (opt.passwordStdin) {
+        // 从标准输入读一行作为口令：写在 argv 里的口令同机其他进程都能读到
+        //（--quiet 的开机脚本里还会长期留在命令行上）。
+        QTextStream in(stdin);
+        password = in.readLine();
+        if (password.endsWith(QLatin1Char('\r')))
+            password.chop(1);
+        if (password.isEmpty())
+            return usageError(QStringLiteral("从标准输入读到的口令为空"));
+        // 与位置口令同一道规则：--host 的口令政策要在进事件循环前拦下。
+        if (hostMode && !lanrdp::isValidPassword(password))
+            return usageError(
+                QStringLiteral("--host 的口令至少 6 位，且只能用英文字母、数字和符号"));
+    }
     const QString peerHost       = opt.peerHost;
     const QString recvDir        = opt.recvDir;
     const QString sendFilePath   = opt.sendFilePath;

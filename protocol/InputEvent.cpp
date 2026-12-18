@@ -119,4 +119,42 @@ std::optional<InputEvent> decodeInputEvent(const QByteArray &payload)
     return std::nullopt;  // 未知 kind
 }
 
+QByteArray encodeInputText(const QString &text)
+{
+    if (text.isEmpty() || text.size() > int(kMaxInputTextUnits))
+        return {};
+
+    QByteArray payload;
+    payload.reserve(2 + int(text.size()) * 2);
+    le::appendU16(payload, static_cast<std::uint16_t>(text.size()));
+    const ushort *units = text.utf16();
+    for (qsizetype i = 0; i < text.size(); ++i)
+        le::appendU16(payload, units[i]);
+    return payload;
+}
+
+std::optional<QString> decodeInputText(const QByteArray &payload)
+{
+    if (payload.size() < 2)
+        return std::nullopt;
+
+    std::uint16_t count = 0;
+    if (!le::tryReadU16(payload, 0, &count))
+        return std::nullopt;
+    if (count == 0 || count > kMaxInputTextUnits)
+        return std::nullopt;
+    if (payload.size() != 2 + int(count) * 2)
+        return std::nullopt;   // 不多不少
+
+    QString out;
+    out.resize(count);
+    for (int i = 0; i < int(count); ++i) {
+        std::uint16_t unit = 0;
+        if (!le::tryReadU16(payload, 2 + i * 2, &unit))
+            return std::nullopt;
+        out[i] = QChar(unit);
+    }
+    return out;
+}
+
 } // namespace lanrdp

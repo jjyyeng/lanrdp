@@ -34,6 +34,10 @@ private slots:
     // 补抬起必须带回按下时的扩展位，否则右 Ctrl 被抬成左 Ctrl、永久卡住。
     void keyUpStrokesKeepExtendedBit();
     void releaseKeysIsNoOpOnEmptySet();
+
+    // 文本直送：码元顺序（含代理对两个码元各自成对）+ 空串不发针
+    void textStrokesKeepCodeUnitsInOrder();
+    void injectTextIsNoOpForEmptyText();
 };
 
 namespace {
@@ -458,6 +462,27 @@ void TestInjector::releaseKeysIsNoOpOnEmptySet()
     // 空集合必须直接返回成功、不发针 —— 正常操作（没有卡键）时
     // 这条兜底一次都不该碰系统。
     QVERIFY(lanrdp::releaseKeys({}));
+}
+
+void TestInjector::textStrokesKeepCodeUnitsInOrder()
+{
+    const QString text = QStringLiteral("A中😀");   // 含一个代理对（😀 = 两个 UTF-16 码元）
+    const QVector<lanrdp::TextStroke> strokes = lanrdp::textStrokes(text);
+
+    const ushort *units = text.utf16();
+    QCOMPARE(strokes.size(), int(text.size()) * 2);
+    for (int i = 0; i < int(text.size()); ++i) {
+        QCOMPARE(strokes.at(i * 2).codeUnit, quint16(units[i]));
+        QCOMPARE(strokes.at(i * 2).keyUp, false);
+        QCOMPARE(strokes.at(i * 2 + 1).codeUnit, quint16(units[i]));
+        QCOMPARE(strokes.at(i * 2 + 1).keyUp, true);
+    }
+}
+
+void TestInjector::injectTextIsNoOpForEmptyText()
+{
+    // 空串不往系统灌针（测试进程里绝不能真的打字）
+    QVERIFY(lanrdp::injectText(QString()));
 }
 
 QTEST_GUILESS_MAIN(TestInjector)

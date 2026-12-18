@@ -23,6 +23,8 @@ private slots:
     void roundTripsUiTheme();
     // 三项行为偏好（app/*）的三态：没存过 / on / off 必须分得开
     void roundTripsBehaviorSwitches();
+    // 数值型偏好（发送限速）：没存过 / 存过 / 非法值三者分开
+    void roundTripsSendRateLimitNumber();
     void keepsPasswordOutOfPlainText();
     void ignoresCorruptedSecret();
     void fallsBackOnInsaneValues();
@@ -144,6 +146,7 @@ void TestSessionStore::roundTripsBehaviorSwitches()
     lanrdp::SessionStore store(iniPath(dir));
 
     const QString keys[] = {lanrdp::appAutoReconnectKey(), lanrdp::appReceiveAudioKey(),
+                            lanrdp::appClipboardSyncKey(),
                             lanrdp::appTrayResidentKey(), lanrdp::appSingleInstanceKey()};
     for (const QString &key : keys) {
         QVERIFY2(!key.isEmpty(), "键名不能为空");
@@ -161,12 +164,19 @@ void TestSessionStore::roundTripsBehaviorSwitches()
              "只勾了托盘，自动重连应当仍是「没存过」");
     QVERIFY2(!store.loadAppSwitch(lanrdp::appReceiveAudioKey()).has_value(),
              "只勾了托盘，声音应当仍是「没存过」");
+    QVERIFY2(!store.loadAppSwitch(lanrdp::appClipboardSyncKey()).has_value(),
+             "只勾了托盘，同步剪贴板应当仍是「没存过」");
 
     // 关掉必须能读回「明确关掉了」
     QVERIFY(store.saveAppSwitch(lanrdp::appAutoReconnectKey(), false));
     const auto reconnect = store.loadAppSwitch(lanrdp::appAutoReconnectKey());
     QVERIFY2(reconnect.has_value(), "存了 false 也算存过 —— 不能退化成「没存过」");
     QVERIFY(!*reconnect);
+
+    QVERIFY(store.saveAppSwitch(lanrdp::appClipboardSyncKey(), false));
+    const auto clipboard = store.loadAppSwitch(lanrdp::appClipboardSyncKey());
+    QVERIFY2(clipboard.has_value(), "同步剪贴板存了 false 也必须算「存过」");
+    QVERIFY(!*clipboard);
 
     // 写别的键不该互相冲掉 —— 冲掉的表现是「换了主题，单实例又变回默认」
     QVERIFY(store.saveUiTheme(QStringLiteral("light")));
@@ -179,6 +189,50 @@ void TestSessionStore::roundTripsBehaviorSwitches()
     lanrdp::SessionStore disabled;
     QVERIFY(!disabled.loadAppSwitch(lanrdp::appTrayResidentKey()).has_value());
     QVERIFY(!disabled.saveAppSwitch(lanrdp::appTrayResidentKey(), true));
+}
+
+void TestSessionStore::roundTripsSendRateLimitNumber()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = iniPath(dir);
+    lanrdp::SessionStore store(path);
+
+    const QString key = lanrdp::appSendRateLimitKey();
+    QVERIFY2(!key.isEmpty(), "键名不能为空");
+    QVERIFY2(!store.loadAppNumber(key).has_value(), "没存过时必须返回 nullopt");
+
+    // 0 = 不限，也是一个合法取值（与「没存过」分开）
+    QVERIFY(store.saveAppNumber(key, 0));
+    const auto zero = store.loadAppNumber(key);
+    QVERIFY2(zero.has_value() && *zero == 0, "0 必须能读回 0");
+    QVERIFY(store.saveAppNumber(key, 1024 * 1024));
+    QCOMPARE(store.loadAppNumber(key).value_or(-1), qint64(1024 * 1024));
+
+    // 写限速不该冲掉同文件里的开关
+    QVERIFY(store.saveAppSwitch(lanrdp::appClipboardSyncKey(), false));
+    QVERIFY(store.saveAppNumber(key, 512 * 1024));
+    QCOMPARE(store.loadAppNumber(key).value_or(-1), qint64(512 * 1024));
+    QVERIFY(store.loadAppSwitch(lanrdp::appClipboardSyncKey()).has_value());
+
+    // 手改 ini 成非法值：当作「没存过」，不能让调用方拿到负数
+    {
+        QSettings ini(path, QSettings::IniFormat);
+        ini.setValue(key, QStringLiteral("abc"));
+        ini.sync();
+    }
+    QVERIFY(!store.loadAppNumber(key).has_value());
+    {
+        QSettings ini(path, QSettings::IniFormat);
+        ini.setValue(key, -5);
+        ini.sync();
+    }
+    QVERIFY(!store.loadAppNumber(key).has_value());
+
+    // 停用时不读不写
+    lanrdp::SessionStore disabled;
+    QVERIFY(!disabled.loadAppNumber(key).has_value());
+    QVERIFY(!disabled.saveAppNumber(key, 1));
 }
 
 // ini 是纯文本，用户/备份工具/同步盘都能读到。口令一旦以明文躺在里面，

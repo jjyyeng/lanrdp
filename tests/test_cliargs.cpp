@@ -22,6 +22,12 @@ private slots:
     void expectFrameTakesOptionalNumber();
     void parsesCursorPosAndInjectLocal();
     void parsesLogFileAndRecvDir();
+    // 口令从 stdin 读（argv 里不留痕）
+    void parsesPasswordStdinForHost();
+    void parsesPasswordStdinForConnect();
+    void rejectsPasswordStdinWithoutMode();
+    void rejectsHostWithBothPasswordAndStdin();
+    void rejectsConnectWithBothPasswordAndStdin();
 
     // ---- 错误路径：一律 ok=false 且带可读原因 ----
     void rejectsUnknownArgument();
@@ -168,6 +174,65 @@ void TestCliArgs::parsesLogFileAndRecvDir()
                                              QStringLiteral("D:/x/lanrdp.log") });
     QVERIFY2(r.ok, qPrintable(r.error));
     QCOMPARE(r.options.logFilePath, QStringLiteral("D:/x/lanrdp.log"));
+}
+
+void TestCliArgs::parsesPasswordStdinForHost()
+{
+    const lanrdp::CliParseResult r = parse({ QStringLiteral("--host"), QStringLiteral("9100"),
+                                             QStringLiteral("--password-stdin"),
+                                             QStringLiteral("--quiet") });
+    QVERIFY2(r.ok, qPrintable(r.error));
+    QVERIFY(r.options.hostMode);
+    QCOMPARE(r.options.hostPort, quint16(9100));
+    QVERIFY(r.options.passwordStdin);
+    QVERIFY2(r.options.password.isEmpty(), "口令来自 stdin，解析阶段不该填进 password");
+    QVERIFY(r.options.quiet);
+
+    // 位置口令仍是旧语法
+    const lanrdp::CliParseResult old = parse({ QStringLiteral("--host"), QStringLiteral("9100"),
+                                               QStringLiteral("secret") });
+    QVERIFY2(old.ok, qPrintable(old.error));
+    QVERIFY(!old.options.passwordStdin);
+    QCOMPARE(old.options.password, QStringLiteral("secret"));
+}
+
+void TestCliArgs::parsesPasswordStdinForConnect()
+{
+    const lanrdp::CliParseResult r =
+        parse({ QStringLiteral("--connect"), QStringLiteral("192.168.1.5:9200"),
+                QStringLiteral("--password-stdin"), QStringLiteral("--quit-on-result") });
+    QVERIFY2(r.ok, qPrintable(r.error));
+    QVERIFY(r.options.connectMode);
+    QCOMPARE(r.options.peerHost, QStringLiteral("192.168.1.5"));
+    QCOMPARE(r.options.peerPort, quint16(9200));
+    QVERIFY(r.options.passwordStdin);
+    QVERIFY(r.options.password.isEmpty());
+    QVERIFY(r.options.quitOnResult);
+}
+
+void TestCliArgs::rejectsPasswordStdinWithoutMode()
+{
+    const lanrdp::CliParseResult r = parse({ QStringLiteral("--password-stdin") });
+    QVERIFY(!r.ok);
+    QVERIFY2(r.error.contains(QStringLiteral("--password-stdin")), qPrintable(r.error));
+}
+
+void TestCliArgs::rejectsHostWithBothPasswordAndStdin()
+{
+    const lanrdp::CliParseResult r =
+        parse({ QStringLiteral("--host"), QStringLiteral("9000"), QStringLiteral("secret"),
+                QStringLiteral("--password-stdin") });
+    QVERIFY(!r.ok);
+    QVERIFY2(r.error.contains(QStringLiteral("--password-stdin")), qPrintable(r.error));
+}
+
+void TestCliArgs::rejectsConnectWithBothPasswordAndStdin()
+{
+    const lanrdp::CliParseResult r =
+        parse({ QStringLiteral("--connect"), QStringLiteral("1.2.3.4:9000"),
+                QStringLiteral("pw"), QStringLiteral("--password-stdin") });
+    QVERIFY(!r.ok);
+    QVERIFY2(r.error.contains(QStringLiteral("--password-stdin")), qPrintable(r.error));
 }
 
 void TestCliArgs::rejectsUnknownArgument()

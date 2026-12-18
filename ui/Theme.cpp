@@ -257,7 +257,7 @@ QStatusBar {
 }
 QStatusBar::item { border: none; }
 
-QLineEdit, QSpinBox, QComboBox {
+QLineEdit, QSpinBox, QComboBox, QPlainTextEdit {
     background: %4;
     color: %5;
     border: 1px solid %3;
@@ -266,8 +266,8 @@ QLineEdit, QSpinBox, QComboBox {
     selection-background-color: %6;
     selection-color: %7;
 }
-QLineEdit:focus, QSpinBox:focus, QComboBox:focus { border-color: %6; }
-QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled { color: %8; }
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus { border-color: %6; }
+QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled, QPlainTextEdit:disabled { color: %8; }
 )").arg(c.windowBg.darker(115).name(), c.textSecondary.name(), c.border.name(),
        c.surface.name(), c.textPrimary.name(), c.accent.name(),
        c.onAccent.name(), c.textMuted.name());
@@ -340,6 +340,7 @@ QProgressBar::chunk { background: %6; border-radius: 3px; }
 
 QLabel#passwordErrorHint { color: %7; }
 QLabel#connectErrorHint { color: %7; }
+QLabel#textSendErrorHint { color: %7; }
 QLabel#formHint { color: %1; }
 QLabel#firewallHint { color: %8; }
 QLabel#insecureHint { color: %9; }

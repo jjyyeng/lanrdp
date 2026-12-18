@@ -156,6 +156,22 @@ void ClipboardSync::setFrameSink(FrameSink sink)
     sink_ = std::move(sink);
 }
 
+void ClipboardSync::setEnabled(bool enabled)
+{
+    if (enabled_ == enabled)
+        return;
+
+    enabled_ = enabled;
+    if (!enabled_) {
+        cancelIncomingFiles();
+        discardPendingLocalFiles();
+        // 关闭期间本机剪贴板被改过也收不到事件；留着旧的「上次收发」记录，
+        // 重新打开后第一次真更新会被当成重复内容吞掉。
+        lastSynced_.clear();
+        lastFiles_.clear();
+    }
+}
+
 void ClipboardSync::discardPendingLocalFiles()
 {
     if (pendingFiles_.isEmpty())
@@ -175,16 +191,23 @@ void ClipboardSync::setFileAssembleTimeoutMs(int ms)
 
 bool ClipboardSync::handleFrame(const Frame &frame)
 {
-    if (frame.type == static_cast<std::uint8_t>(FrameType::ClipboardFiles)) {
+    const bool isFiles = frame.type == static_cast<std::uint8_t>(FrameType::ClipboardFiles);
+    const bool isText  = frame.type == static_cast<std::uint8_t>(FrameType::ClipboardText);
+    if (!isFiles && !isText)
+        return false;
+
+    // 关闭同步时仍「消费」属于本类的帧（上层据此不再往下分发），但一律丢弃：
+    // 不写本机剪贴板，也不进入凑批。
+    if (!enabled_)
+        return true;
+
+    if (isFiles) {
         const auto decoded = decodeClipboardFiles(frame.payload);
         if (!decoded)
             return true;   // 属于本类的帧，但载荷非法 -> 丢弃（不断连）
         beginIncomingFiles(decoded->names);
         return true;
     }
-
-    if (frame.type != static_cast<std::uint8_t>(FrameType::ClipboardText))
-        return false;
 
     const auto decoded = decodeClipboardText(frame.payload);
     if (!decoded)
@@ -198,12 +221,14 @@ void ClipboardSync::onLocalChanged()
 {
     if (applyingRemote_)  // 回环抑制 ①：这是我们自己刚写进去的
         return;
+    if (!enabled_)        // 关闭同步：本机复制什么都不做（待发也不点亮）
+        return;
     pushLocal();
 }
 
 void ClipboardSync::pushLocal()
 {
-    if (!port_)
+    if (!port_ || !enabled_)
         return;
 
     // 文件优先于文本：Explorer 复制文件时往往**同时**放一份「文件名当文本」，
@@ -275,6 +300,8 @@ void ClipboardSync::beginIncomingFiles(const QStringList &names)
 
 void ClipboardSync::noteReceivedFile(const QString &path)
 {
+    if (!enabled_)
+        return;   // 关闭同步后落盘的文件不该再往剪贴板里凑批
     if (incomingNames_.isEmpty())
         return;   // 不在凑批状态：这是「发送文件…」或拖入的那类，不动剪贴板
 

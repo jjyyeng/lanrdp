@@ -20,6 +20,7 @@ constexpr int kSha256Size = 32;
 constexpr std::size_t kFileHeaderFixedSize = 4 + 2 + 8;      // transferId + nameLen + totalSize
 constexpr std::size_t kFileChunkHeaderSize = 4 + 8;          // transferId + offset
 constexpr std::size_t kFileEndSize         = 4 + 8 + kSha256Size;
+constexpr std::size_t kFileCancelSize      = 4;               // transferId
 
 // FILE_HEADER（type=7）：一次传输的开场，声明文件名与总长度。
 struct FileHeader
@@ -53,6 +54,10 @@ std::optional<FileChunk> decodeFileChunk(const QByteArray &payload);
 
 QByteArray             encodeFileEnd(const FileEnd &end);
 std::optional<FileEnd> decodeFileEnd(const QByteArray &payload);
+
+// FILE_CANCEL（type=23）：发送端主动取消在途传输。载荷只有 transferId（4 B）。
+QByteArray                   encodeFileCancel(std::uint32_t transferId);
+std::optional<std::uint32_t> decodeFileCancel(const QByteArray &payload);
 
 // 把对端给的文件名清洗成可安全落盘的纯文件名：去掉目录部分与非法字符，
 // 处理 Windows 保留设备名与结尾点号；无法清洗时回退为 "file"。

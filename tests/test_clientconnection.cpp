@@ -22,7 +22,10 @@
 #include "net/HostServer.h"
 #include "net/Session.h"
 #include "protocol/Clipboard.h"
+#include "protocol/Cursor.h"
 #include "protocol/FileTransfer.h"
+#include "protocol/Frame.h"
+#include "protocol/InputEvent.h"
 
 // ClientConnection 的**通用行为**测试。
 //
@@ -45,6 +48,8 @@ private slots:
     void deadLinkDetectionPicksClockByFirstByte();
     // 自动重连退避必须逐轮增长（不能在每轮 connectTo 里被清零）
     void reconnectBackoffGrowsAcrossAutoReconnects();
+    // 自动重连不能无限重试：到上限就停下等用户点【重连】
+    void autoReconnectStopsAfterMaxAttempts();
     // 口令被拒 ≠ 网络故障：不许自动重连（否则拿错口令无限重试 + 刷爆对端退避）
     void authRejectionStopsAutoReconnect();
     // 退役 socket 的迟到错误不许结算到新一轮尝试上（否则新连接永远 ready 不了）
@@ -57,8 +62,17 @@ private slots:
     void failedFileAbandonsTheRestOfTheBatch();
     // 剪贴板里的一批文件：先清单、再文件，两者必须指向同一批
     void sendClipboardFilesSendsManifestThenFiles();
+    // 0 字节文件跳过而不是整批放弃；清单也只剩真正要发的那批
+    void emptyFilesAreSkippedWithoutAbandoningTheBatch();
+    void clipboardBatchSkipsEmptyFilesAndKeepsManifestInSync();
     // 反向（被控端 → 控制端）：只有本端持着操作权时才把文件写到本机硬盘
     void fileFramesRequireTheInputToken();
+    // 令牌申请被拒后进入冷却：期间按键不再反复重发 TokenReq
+    void rejectedTokenRequestCoolsDown();
+    // 文本直送：未持令牌不发帧（只申请）、持令牌发 INPUT_TEXT、空串/超长本地拒绝
+    void sendTextSendsInputText();
+    // 远端光标帧（v8）：合法帧转发为信号、坏载荷静默丢弃、断连发 cursorReset
+    void cursorFramesEmitSignalsAndResetOnDisconnect();
 };
 
 // 传输 id 从随机值起步、同连接内递增。
@@ -200,6 +214,58 @@ void TestClientConnection::reconnectBackoffGrowsAcrossAutoReconnects()
     QCOMPARE(attempts.at(2), QStringLiteral("3"));
 
     conn.disconnectNow();   // 收尾：停掉在途退避，别把定时器留给后续用例
+    killer.close();
+}
+
+// 自动重连必须有上限：连续失败到顶就停下并提示用户，不能每 30 秒无休止地重试。
+void TestClientConnection::autoReconnectStopsAfterMaxAttempts()
+{
+    lanrdp::ClientConnection conn;
+    conn.setReconnectBaseDelayMs(5);
+    conn.setMaxReconnectAttempts(3);
+    QCOMPARE(conn.maxReconnectAttempts(), 3);
+
+    QStringList lines;
+    int         scheduled = 0;
+    bool        stopped   = false;
+    QObject::connect(&conn, &lanrdp::ClientConnection::logMessage, &conn,
+                     [&lines, &scheduled, &stopped](const QString &line) {
+                         lines << line;
+                         if (line.contains(QStringLiteral("后重连")))
+                             ++scheduled;
+                         if (line.contains(QStringLiteral("自动重连已停止")))
+                             stopped = true;
+                     });
+
+    QTcpServer killer;
+    QVERIFY(killer.listen(QHostAddress::LocalHost, 0));
+    QObject::connect(&killer, &QTcpServer::newConnection, &killer, [&killer]() {
+        while (killer.hasPendingConnections()) {
+            QTcpSocket *s = killer.nextPendingConnection();
+            s->abort();
+            s->deleteLater();
+        }
+    });
+
+    conn.connectTo(QStringLiteral("127.0.0.1"), killer.serverPort(), QStringLiteral("pw"));
+
+    QElapsedTimer t;
+    t.start();
+    while (!stopped && t.elapsed() < 1500)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+
+    QVERIFY2(stopped, qPrintable(QStringLiteral("重连到上限后应当停下；日志：\n%1")
+                                     .arg(lines.join(QLatin1Char('\n')))));
+    QCOMPARE(scheduled, 3);
+    QVERIFY2(!conn.reconnectPending(), "停下之后不该还留着退避定时器");
+
+    // 停下之后给足时间：不能再偷偷排第 4 次
+    t.restart();
+    while (t.elapsed() < 200)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+    QCOMPARE(scheduled, 3);
+
+    conn.disconnectNow();
     killer.close();
 }
 
@@ -582,6 +648,178 @@ void TestClientConnection::sendClipboardFilesSendsManifestThenFiles()
     conn.disconnectNow();
 }
 
+// 0 字节文件：协议里 FILE_HEADER 拒收 totalSize == 0，所以队列直接把它滤掉，
+// 其余文件照常发送 —— 不能让它一份失败把整批带走（资源管理器里选一批文件时
+// 空文件很常见：.gitkeep / 空 txt / 锁文件）。
+void TestClientConnection::emptyFilesAreSkippedWithoutAbandoningTheBatch()
+{
+    lanrdp::HostServer host(QStringLiteral("secret"));
+    lanrdp::AuthBackoff::Config cfg;
+    cfg.baseDelayMs = 0;
+    cfg.maxDelayMs  = 0;
+    host.setBackoffConfig(cfg);
+    QVERIFY(host.listen(0, QHostAddress::LocalHost));
+
+    QTemporaryDir recvDir;
+    QVERIFY(recvDir.isValid());
+
+    auto receiver = std::make_unique<lanrdp::FileReceiver>(recvDir.path());
+    QStringList landed;
+    QObject::connect(receiver.get(), &lanrdp::FileReceiver::finished, receiver.get(),
+                     [&landed](bool ok, const QString &path, const QString &) {
+                         if (ok)
+                             landed.append(QFileInfo(path).fileName());
+                     });
+    QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
+                     [&receiver](lanrdp::Session *session) {
+                         QObject::connect(session, &lanrdp::Session::frameReceived,
+                                          receiver.get(),
+                                          [&receiver, session](const lanrdp::Frame &frame) {
+                                              receiver->onFrame(session, frame);
+                                          });
+                     });
+
+    lanrdp::ClientConnection conn;
+    QStringList started;
+    QStringList logs;
+    QStringList statuses;
+    QObject::connect(&conn, &lanrdp::ClientConnection::fileStarted, &conn,
+                     [&started](const QString &name, quint64) { started.append(name); });
+    QObject::connect(&conn, &lanrdp::ClientConnection::logMessage, &conn,
+                     [&logs](const QString &message) { logs.append(message); });
+    QObject::connect(&conn, &lanrdp::ClientConnection::statusMessage, &conn,
+                     [&statuses](const QString &text) { statuses.append(text); });
+
+    conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
+    QElapsedTimer t;
+    t.start();
+    while (!conn.ready() && t.elapsed() < 5000)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+    QVERIFY2(conn.ready(), "应当能连上测试用被控端");
+
+    QTemporaryDir sendDir;
+    QVERIFY(sendDir.isValid());
+    auto createFile = [&sendDir](const QString &name, const QByteArray &body) {
+        const QString path = QDir(sendDir.path()).absoluteFilePath(name);
+        QFile         file(path);
+        if (!file.open(QIODevice::WriteOnly))
+            return QString();
+        file.write(body);
+        return path;
+    };
+    const QString first = createFile(QStringLiteral("a.txt"), QByteArrayLiteral("alpha"));
+    const QString empty = createFile(QStringLiteral("empty.txt"), QByteArray());
+    const QString third = createFile(QStringLiteral("c.txt"), QByteArrayLiteral("gamma"));
+    QVERIFY(!first.isEmpty());
+    QVERIFY(!empty.isEmpty());
+    QVERIFY(!third.isEmpty());
+    QCOMPARE(QFileInfo(empty).size(), qint64(0));
+
+    QVERIFY(conn.sendFiles(QStringList{first, empty, third}));
+    QTRY_COMPARE_WITH_TIMEOUT(landed.size(), 2, 15000);
+    QCOMPARE(landed, (QStringList{QStringLiteral("a.txt"), QStringLiteral("c.txt")}));
+    QCOMPARE(started, (QStringList{QStringLiteral("a.txt"), QStringLiteral("c.txt")}));
+    QVERIFY2(logs.filter(QStringLiteral("已放弃队列中剩余的")).isEmpty(),
+             qPrintable(logs.join(QLatin1Char('\n'))));
+    QVERIFY2(!logs.filter(QStringLiteral("已跳过 1 个空文件")).isEmpty(),
+             qPrintable(logs.join(QLatin1Char('\n'))));
+    QVERIFY2(!statuses.filter(QStringLiteral("已跳过 1 个空文件")).isEmpty(),
+             qPrintable(statuses.join(QLatin1Char('\n'))));
+
+    // 只挑了一个空文件：一个都不发，而且状态栏要说清原因（不能静默失败）
+    QVERIFY2(!conn.sendFile(empty), "只挑了空文件时不应启动发送");
+    QVERIFY2(!statuses.isEmpty() && statuses.last().contains(QStringLiteral("空文件")),
+             qPrintable(statuses.join(QLatin1Char('\n'))));
+
+    QTest::qWait(200);
+    QCOMPARE(landed, (QStringList{QStringLiteral("a.txt"), QStringLiteral("c.txt")}));
+
+    conn.disconnectNow();
+}
+
+// 剪贴板这批含空文件：清单与文件必须是同一批（都只剩非空的那些）。
+// 如果清单带上空文件而文件不发，对端会一直等它直到凑批超时，整批作废。
+void TestClientConnection::clipboardBatchSkipsEmptyFilesAndKeepsManifestInSync()
+{
+    lanrdp::HostServer host(QStringLiteral("secret"));
+    lanrdp::AuthBackoff::Config cfg;
+    cfg.baseDelayMs = 0;
+    cfg.maxDelayMs  = 0;
+    host.setBackoffConfig(cfg);
+    QVERIFY(host.listen(0, QHostAddress::LocalHost));
+
+    QTemporaryDir recvDir;
+    QVERIFY(recvDir.isValid());
+
+    auto receiver = std::make_unique<lanrdp::FileReceiver>(recvDir.path());
+    QStringList landed;
+    QObject::connect(receiver.get(), &lanrdp::FileReceiver::finished, receiver.get(),
+                     [&landed](bool ok, const QString &path, const QString &) {
+                         if (ok)
+                             landed.append(QFileInfo(path).fileName());
+                     });
+
+    auto clipboard = std::make_unique<lanrdp::ClipboardSync>();
+    QStringList manifestCalls;
+    QObject::connect(clipboard.get(), &lanrdp::ClipboardSync::filesIncoming, clipboard.get(),
+                     [&manifestCalls](const QStringList &names) { manifestCalls.append(names.join(',')); });
+
+    QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
+                     [&receiver, &clipboard](lanrdp::Session *session) {
+                         QObject::connect(session, &lanrdp::Session::frameReceived, receiver.get(),
+                                          [&receiver, session](const lanrdp::Frame &frame) {
+                                              receiver->onFrame(session, frame);
+                                          });
+                         QObject::connect(session, &lanrdp::Session::frameReceived, clipboard.get(),
+                                          [&clipboard](const lanrdp::Frame &frame) {
+                                              clipboard->handleFrame(frame);
+                                          });
+                     });
+
+    lanrdp::ClientConnection conn;
+    QStringList logs;
+    QStringList statuses;
+    QObject::connect(&conn, &lanrdp::ClientConnection::logMessage, &conn,
+                     [&logs](const QString &line) { logs.append(line); });
+    QObject::connect(&conn, &lanrdp::ClientConnection::statusMessage, &conn,
+                     [&statuses](const QString &line) { statuses.append(line); });
+
+    conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
+    QTRY_VERIFY(conn.ready());
+
+    QTemporaryDir sendDir;
+    QVERIFY(sendDir.isValid());
+    auto createFile = [&sendDir](const QString &name, const QByteArray &body) {
+        const QString path = QDir(sendDir.path()).absoluteFilePath(name);
+        QFile         file(path);
+        if (!file.open(QIODevice::WriteOnly))
+            return QString();
+        file.write(body);
+        return path;
+    };
+    const QString a    = createFile(QStringLiteral("甲.txt"), QByteArrayLiteral("payload-a"));
+    const QString zero = createFile(QStringLiteral("空.txt"), QByteArray());
+    const QString b    = createFile(QStringLiteral("乙.txt"), QByteArrayLiteral("payload-b"));
+    QVERIFY(!a.isEmpty() && !zero.isEmpty() && !b.isEmpty());
+
+    QVERIFY(conn.sendClipboardFiles(QStringList{a, zero, b}));
+    QTRY_COMPARE_WITH_TIMEOUT(landed.size(), 2, 15000);
+    QCOMPARE(landed, (QStringList{QStringLiteral("甲.txt"), QStringLiteral("乙.txt")}));
+    QCOMPARE(manifestCalls, (QStringList{QStringLiteral("甲.txt,乙.txt")}));
+    QVERIFY2(!logs.filter(QStringLiteral("已跳过 1 个空文件")).isEmpty(),
+             qPrintable(logs.join(QLatin1Char('\n'))));
+
+    // 整批都是空文件：不发明细、不发文件，并说清为什么（不能发一个空清单让对端干等）
+    QVERIFY2(!conn.sendClipboardFiles(QStringList{zero}), "全为空文件不应启动发送");
+    QVERIFY2(!logs.filter(QStringLiteral("都是空文件")).isEmpty(),
+             qPrintable(logs.join(QLatin1Char('\n'))));
+    QTest::qWait(200);
+    QCOMPARE(manifestCalls.size(), 1);
+    QCOMPARE(landed.size(), 2);
+
+    conn.disconnectNow();
+}
+
 // 反向传文件（被控端 → 控制端）：本端必须**持着操作权**才收。
 //
 // 门放在 ClientConnection 而不是只放在发送端：对端可以被换成任何东西，
@@ -663,6 +901,221 @@ void TestClientConnection::fileFramesRequireTheInputToken()
     QCOMPARE(back.readAll(), body);
 
     conn.disconnectNow();
+}
+
+// 令牌申请被拒后进入冷却：同一波按键不再反复发 TokenReq（否则被控端要被刷爆）。
+void TestClientConnection::rejectedTokenRequestCoolsDown()
+{
+    lanrdp::HostServer host(QStringLiteral("secret"));
+    lanrdp::AuthBackoff::Config cfg;
+    cfg.baseDelayMs = 0;
+    cfg.maxDelayMs  = 0;
+    host.setBackoffConfig(cfg);
+    QVERIFY(host.listen(0, QHostAddress::LocalHost));
+
+    lanrdp::Session *peer        = nullptr;
+    int              tokenRequests = 0;
+    QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
+                     [&peer, &tokenRequests](lanrdp::Session *session) {
+                         peer = session;
+                         // 模拟「已有人持令牌 / 已锁定」：每个 TokenReq 都回 TokenRelease
+                         QObject::connect(session, &lanrdp::Session::frameReceived, session,
+                                          [session, &tokenRequests](const lanrdp::Frame &f) {
+                                              if (f.type
+                                                  != static_cast<std::uint8_t>(
+                                                      lanrdp::FrameType::TokenReq))
+                                                  return;
+                                              ++tokenRequests;
+                                              lanrdp::Frame release;
+                                              release.type = static_cast<std::uint8_t>(
+                                                  lanrdp::FrameType::TokenRelease);
+                                              session->sendFrame(release);
+                                          });
+                     });
+
+    lanrdp::ClientConnection conn;
+    conn.setInputEnabled(true);
+    conn.setTokenRetryCooldownMs(600);
+    conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
+    QTRY_VERIFY(conn.ready());
+    QTRY_VERIFY(peer != nullptr);
+    QTRY_COMPARE(tokenRequests, 1);   // 连上后自动申请一次
+
+    // 等客户端收到拒绝并进入冷却：此刻在途闩已复位，但仍不许再申请
+    QTest::qWait(150);
+    QVERIFY2(!conn.canRequestToken(), "冷却期间不该允许立刻重新申请");
+
+    lanrdp::InputEvent down;
+    down.kind = lanrdp::InputKind::KeyDown;
+    down.vk   = 0x87;   // VK_F24
+    for (int i = 0; i < 10; ++i) {
+        QTest::qWait(10);
+        conn.sendInput(down);
+    }
+    QCOMPARE(tokenRequests, 1);   // 冷却期内一次都没重发
+
+    // 冷却结束：恢复可申请，下一次按键就能发出新的 TokenReq
+    QTRY_VERIFY_WITH_TIMEOUT(conn.canRequestToken(), 2000);
+    conn.sendInput(down);
+    QTRY_COMPARE_WITH_TIMEOUT(tokenRequests, 2, 2000);
+
+    conn.disconnectNow();
+}
+
+// 文本直送：门控与键鼠输入同级（发送端先看总开关与操作权），载荷严格按
+// encodeInputText 的契约走，空串 / 超过上限在本地就拒掉、一帧都不发。
+void TestClientConnection::sendTextSendsInputText()
+{
+    lanrdp::HostServer host(QStringLiteral("secret"));
+    lanrdp::AuthBackoff::Config cfg;
+    cfg.baseDelayMs = 0;
+    cfg.maxDelayMs  = 0;
+    host.setBackoffConfig(cfg);
+    QVERIFY(host.listen(0, QHostAddress::LocalHost));
+
+    lanrdp::Session *peer          = nullptr;
+    QStringList      texts;
+    int              tokenRequests = 0;
+    // 帧监听挂在 clientAuthenticated 里：连上后会**自动**申请一次令牌，
+    // 挂晚了就看不见这一帧（只能在会话回调里接，不能等 ready 之后再接）。
+    QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
+                     [&peer, &texts, &tokenRequests](lanrdp::Session *session) {
+                         peer = session;
+                         QObject::connect(session, &lanrdp::Session::frameReceived, session,
+                                          [&texts, &tokenRequests](const lanrdp::Frame &f) {
+                                              if (f.type == static_cast<std::uint8_t>(
+                                                                lanrdp::FrameType::InputText)) {
+                                                  if (auto decoded = lanrdp::decodeInputText(
+                                                          f.payload))
+                                                      texts << *decoded;
+                                                  else
+                                                      texts << QStringLiteral("<非法载荷>");
+                                              } else if (f.type
+                                                         == static_cast<std::uint8_t>(
+                                                             lanrdp::FrameType::TokenReq)) {
+                                                  ++tokenRequests;
+                                              }
+                                          });
+                     });
+
+    lanrdp::ClientConnection conn;
+    QVERIFY2(!conn.sendText(QStringLiteral("未连接")), "没连上时不该发送");
+
+    conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
+    QTRY_VERIFY(conn.ready());
+    QTRY_VERIFY(peer != nullptr);
+    QTRY_COMPARE(tokenRequests, 1);   // 连上后自动申请一次
+
+    QStringList logs;
+    QObject::connect(&conn, &lanrdp::ClientConnection::logMessage, &conn,
+                     [&logs](const QString &line) { logs << line; });
+
+    conn.setInputEnabled(true);
+
+    // 空串 / 超过码元上限：本地直接拒，不发帧也不多发申请
+    QVERIFY2(!conn.sendText(QString()), "空串不该发送");
+    QVERIFY2(!conn.sendText(QString(lanrdp::kMaxInputTextUnits + 1, QLatin1Char('a'))),
+             "超过码元上限不该发送");
+    QTest::qWait(50);
+    QVERIFY(texts.isEmpty());
+    QCOMPARE(tokenRequests, 1);
+
+    // ① 没操作权：返回失败、不丢字（调用方保留内容），申请在途时不再重复发
+    QVERIFY2(!conn.hasToken(), "被控端没发令牌时本端不该自认为持有操作权");
+    QVERIFY2(!conn.sendText(QStringLiteral("还没拿到操作权")), "没操作权时不该声称发送成功");
+    QTest::qWait(100);
+    QCOMPARE(tokenRequests, 1);
+    QVERIFY2(texts.isEmpty(), "没操作权时不该有 INPUT_TEXT 发到对端");
+    QVERIFY2(!logs.isEmpty() && logs.last().contains(QStringLiteral("操作权")),
+             qPrintable(logs.join(QLatin1Char('\n'))));
+
+    // ② 拿到操作权：同一段文字按 UTF-16 码元原样到达（中文 + emoji 代理对都要过）
+    lanrdp::Frame grant;
+    grant.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenGrant);
+    peer->sendFrame(grant);
+    QTRY_VERIFY(conn.hasToken());
+
+    const QString payload = QStringLiteral("Hello, 中文！😀");
+    QVERIFY2(conn.sendText(payload), "持操作权 + 总开关打开时发送应成功");
+    QTRY_COMPARE_WITH_TIMEOUT(texts.size(), 1, 2000);
+    QCOMPARE(texts.first(), payload);
+
+    // ③ 全局键鼠开关关着：拒发、不产生新帧
+    conn.setInputEnabled(false);
+    QVERIFY2(!conn.sendText(QStringLiteral("关着总开关")), "键鼠总开关关着时不该发送");
+    QTest::qWait(100);
+    QCOMPARE(texts.size(), 1);
+
+    conn.disconnectNow();
+}
+
+void TestClientConnection::cursorFramesEmitSignalsAndResetOnDisconnect()
+{
+    lanrdp::HostServer host(QStringLiteral("secret"));
+    lanrdp::AuthBackoff::Config cfg;
+    cfg.baseDelayMs = 0;
+    cfg.maxDelayMs  = 0;
+    host.setBackoffConfig(cfg);
+    QVERIFY(host.listen(0, QHostAddress::LocalHost));
+
+    lanrdp::Session *peer = nullptr;
+    QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
+                     [&peer](lanrdp::Session *session) { peer = session; });
+
+    lanrdp::ClientConnection conn;
+    QSignalSpy posSpy(&conn, &lanrdp::ClientConnection::cursorPosChanged);
+    QSignalSpy shapeSpy(&conn, &lanrdp::ClientConnection::cursorShapeChanged);
+    QSignalSpy resetSpy(&conn, &lanrdp::ClientConnection::cursorReset);
+    QVERIFY(posSpy.isValid());
+    QVERIFY(shapeSpy.isValid());
+    QVERIFY(resetSpy.isValid());
+
+    conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
+    QTRY_VERIFY(conn.ready());
+    QTRY_VERIFY(peer != nullptr);
+
+    // 合法位置帧 -> 信号带回可见性 + 归一化坐标
+    lanrdp::CursorPos pos;
+    pos.visible = true;
+    pos.nx      = 1234;
+    pos.ny      = 5678;
+    peer->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::CursorPos),
+                    lanrdp::encodeCursorPos(pos));
+    QTRY_COMPARE_WITH_TIMEOUT(posSpy.count(), 1, 2000);
+    QCOMPARE(posSpy.at(0).at(0).toBool(), true);
+    QCOMPARE(posSpy.at(0).at(1).value<quint16>(), quint16(1234));
+    QCOMPARE(posSpy.at(0).at(2).value<quint16>(), quint16(5678));
+
+    // 合法形状帧 -> 信号带着完整形状（含归一化显示尺寸与预乘像素）
+    lanrdp::CursorShape shape;
+    shape.width  = 2;
+    shape.height = 2;
+    shape.normW  = 1000;
+    shape.normH  = 2000;
+    shape.pixels = QByteArray(2 * 2 * 4, char(0x33));
+    peer->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::CursorShape),
+                    lanrdp::encodeCursorShape(shape));
+    QTRY_COMPARE_WITH_TIMEOUT(shapeSpy.count(), 1, 2000);
+    const auto got = shapeSpy.at(0).at(0).value<lanrdp::CursorShape>();
+    QCOMPARE(got.width, shape.width);
+    QCOMPARE(got.height, shape.height);
+    QCOMPARE(got.normW, shape.normW);
+    QCOMPARE(got.normH, shape.normH);
+    QCOMPARE(got.pixels, shape.pixels);
+
+    // 坏载荷静默丢弃：不能把脏数据当光标状态，也不能断掉整条连接
+    peer->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::CursorPos),
+                    QByteArrayLiteral("xx"));
+    peer->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::CursorShape),
+                    QByteArrayLiteral("yy"));
+    QTest::qWait(120);
+    QCOMPARE(posSpy.count(), 1);
+    QCOMPARE(shapeSpy.count(), 1);
+    QVERIFY(conn.ready());
+
+    // 断连：这一格的光标叠层收起
+    conn.disconnectNow();
+    QTRY_VERIFY_WITH_TIMEOUT(resetSpy.count() >= 1, 2000);
 }
 
 QTEST_GUILESS_MAIN(TestClientConnection)

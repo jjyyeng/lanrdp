@@ -38,6 +38,8 @@ private slots:
     void repeatedListenLeavesOnePipeline();
     // 名字必须带协议版本，否则新旧两份程序会互相吞掉
     void keyCarriesProtocolVersion();
+    // 管道必须显式收紧到同用户，不能依赖平台默认 ACL
+    void listenRestrictsPipeToSameUser();
 };
 
 void TestSingleInstance::listenSucceeds()
@@ -137,6 +139,27 @@ void TestSingleInstance::keyCarriesProtocolVersion()
 
     // 同一个构建里必须稳定：探测与监听各算一次，飘了就等于「自己拦不住自己」。
     QCOMPARE(lanrdp::singleInstanceKey(), key);
+}
+
+// 管道访问权限必须是**显式**的同用户限制。
+//
+// 不设 socketOptions 时 Qt 用平台默认 DACL（Windows 下是进程默认 DACL，
+// 管理员组等仍可访问）—— 改了也看不出来，只能直接断言选项位。
+void TestSingleInstance::listenRestrictsPipeToSameUser()
+{
+    SingleInstanceGuard guard;
+    QVERIFY(guard.listen(uniqueKey("acl")));
+
+    const QLocalServer::SocketOptions opts = guard.socketOptions();
+    QVERIFY2(opts.testFlag(QLocalServer::UserAccessOption),
+             "必须设置 UserAccessOption：否则退回平台默认 ACL，跨用户进程也能连");
+    QVERIFY2(!opts.testFlag(QLocalServer::WorldAccessOption),
+             "不能放行任意用户（WorldAccessOption）");
+    QVERIFY2(!opts.testFlag(QLocalServer::OtherAccessOption),
+             "不能设置 OtherAccessOption（Everyone）");
+
+    guard.stop();
+    QVERIFY(guard.socketOptions() == QLocalServer::NoOptions);
 }
 
 QTEST_MAIN(TestSingleInstance)

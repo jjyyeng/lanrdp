@@ -10,6 +10,32 @@
 
 namespace lanrdp {
 
+namespace {
+
+// 0 字节文件没有可传的内容，而线上 FILE_HEADER 明确拒收 totalSize == 0
+//（FileTransfer 编码 / 解码两侧都拦）。所以它根本进不了队列：留在这里只会
+// 在 start() 时失败、按「一份失败整批放弃」把后面正常文件一起毙掉。
+// 不存在的路径不算「空」—— 那仍然应该按原来的失败语义整批放弃。
+QStringList withoutEmptyFiles(const QStringList &paths, int *skipped)
+{
+    QStringList kept;
+    kept.reserve(paths.size());
+    int count = 0;
+    for (const QString &path : paths) {
+        const QFileInfo info(path);
+        if (info.isFile() && info.size() == 0) {
+            ++count;
+            continue;
+        }
+        kept.append(path);
+    }
+    if (skipped)
+        *skipped = count;
+    return kept;
+}
+
+} // namespace
+
 FileSendQueue::FileSendQueue(QObject *parent)
     : QObject(parent)
 {
@@ -41,6 +67,7 @@ void FileSendQueue::ensureSender()
         return;
 
     sender_ = new FileSender(session_, this);
+    sender_->setRateLimitBytesPerSecond(rateBytesPerSec_);
     connect(sender_, &FileSender::started, this, &FileSendQueue::started);
     connect(sender_, &FileSender::progress, this, &FileSendQueue::progress);
     connect(sender_, &FileSender::finished, this,
@@ -66,11 +93,18 @@ bool FileSendQueue::enqueue(const QStringList &paths)
     if (paths.isEmpty() || !session_)
         return false;
 
+    int skipped = 0;
+    const QStringList kept = withoutEmptyFiles(paths, &skipped);
+    if (skipped > 0)
+        emit skippedEmptyFiles(skipped, !kept.isEmpty());
+    if (kept.isEmpty())
+        return false;
+
     ensureSender();
     if (!sender_)
         return false;
 
-    queue_.append(paths);
+    queue_.append(kept);
     pump();
     return true;
 }
@@ -80,16 +114,27 @@ bool FileSendQueue::enqueueClipboardBatch(const QStringList &paths)
     if (paths.isEmpty() || !session_)
         return false;
 
-    if (paths.size() > kClipboardMaxFiles) {
+    // 清单与文件必须是对同一批：先滤掉空文件再按剩下的发清单，
+    // 否则对端会一直等那几个永远不会来的 0 字节文件，直到超时整批作废。
+    int skipped = 0;
+    const QStringList kept = withoutEmptyFiles(paths, &skipped);
+    if (skipped > 0)
+        emit skippedEmptyFiles(skipped, !kept.isEmpty());
+    if (kept.isEmpty()) {
+        emit logMessage(QStringLiteral("剪贴板里的文件没有发出去：都是空文件"));
+        return false;
+    }
+
+    if (kept.size() > kClipboardMaxFiles) {
         emit logMessage(QStringLiteral("剪贴板里的文件没有发出去：一次最多 %1 个，这次有 %2 个")
                             .arg(kClipboardMaxFiles)
-                            .arg(paths.size()));
+                            .arg(kept.size()));
         return false;
     }
 
     QStringList names;
-    names.reserve(paths.size());
-    for (const QString &path : paths)
+    names.reserve(kept.size());
+    for (const QString &path : kept)
         names.append(QFileInfo(path).fileName());
 
     const auto payload = encodeClipboardFiles(names);
@@ -104,7 +149,7 @@ bool FileSendQueue::enqueueClipboardBatch(const QStringList &paths)
     manifest.payload = *payload;
     session_->sendFrame(manifest);
 
-    return enqueue(paths);
+    return enqueue(kept);
 }
 
 bool FileSendQueue::busy() const
@@ -117,6 +162,25 @@ void FileSendQueue::abort()
     queue_.clear();
     if (sender_)
         sender_->abort();
+}
+
+void FileSendQueue::cancel()
+{
+    // 整批取消：与「一份失败整批放弃」同一口径 —— 剪贴板那批缺一个就凑不齐，
+    // 继续发剩下的只会把对端挂在「接收中」。
+    const int left = int(queue_.size());
+    queue_.clear();
+    if (sender_)
+        sender_->cancel();   // 同步 emit finished(false, …, "已取消发送")
+    if (left > 0)
+        emit logMessage(QStringLiteral("已取消发送，队列中剩余的 %1 个文件不再发送").arg(left));
+}
+
+void FileSendQueue::setRateLimitBytesPerSecond(quint64 bytesPerSec)
+{
+    rateBytesPerSec_ = bytesPerSec;
+    if (sender_)
+        sender_->setRateLimitBytesPerSecond(bytesPerSec);
 }
 
 void FileSendQueue::pump()

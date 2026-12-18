@@ -158,6 +158,13 @@ void RemoteView::buildUi()
             [this] { emit pickFileRequested(this); });
     row->addWidget(sendFileButton_);
 
+    textButton_ = newBarButton(bar_, QString(), QStringLiteral("textButton"));
+    textButton_->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    textButton_->setIconSize(QSize(kBarIconSize, kBarIconSize));
+    connect(textButton_, &QToolButton::clicked, this,
+            [this] { emit textSendRequested(this); });
+    row->addWidget(textButton_);
+
     disconnectButton_ = newBarButton(bar_, QString(), QStringLiteral("disconnectButton"));
     disconnectButton_->setToolButtonStyle(Qt::ToolButtonIconOnly);
     disconnectButton_->setIconSize(QSize(kBarIconSize, kBarIconSize));
@@ -215,6 +222,8 @@ void RemoteView::applyTheme()
         screenButton_->setIcon(glyph::icon(glyph::Shape::Monitor, c.textPrimary));
     if (sendFileButton_)
         refreshSendFileButton();
+    if (textButton_)
+        textButton_->setIcon(glyph::icon(glyph::Shape::Text, c.textPrimary));
     if (disconnectButton_)
         disconnectButton_->setIcon(glyph::icon(glyph::Shape::Disconnect, c.danger));
     if (retryButton_)
@@ -252,6 +261,12 @@ void RemoteView::retranslate()
     }
     if (sendFileButton_)
         refreshSendFileButton();
+    if (textButton_) {
+        textButton_->setAccessibleName(tr("发送文字"));
+        textButton_->setToolTip(tr(
+            "输入一段文字直接发送到对方（不经过对方输入法，支持中文）。\n"
+            "需要先取得操作权。"));
+    }
     if (disconnectButton_) {
         disconnectButton_->setAccessibleName(tr("断开"));
         disconnectButton_->setToolTip(tr(

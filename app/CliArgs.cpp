@@ -12,9 +12,11 @@ const char *kUsage =
     "用法：\n"
     "  lanrdp                                   普通 GUI 模式（手动点按钮）\n"
     "  lanrdp --host <port> <password> [--raw] [--bitrate <bps>] [--recv-dir <dir>] [--quiet]\n"
+    "  lanrdp --host <port> --password-stdin [同上]\n"
     "                                           作为被控端监听（口令至少 6 位、仅英文字符；"
     "--quiet 不显示窗口）\n"
     "  lanrdp --connect <ip:port> <password> <动作> [--quiet]\n"
+    "  lanrdp --connect <ip:port> --password-stdin <动作> [--quiet]\n"
     "     动作：\n"
     "       --quit-on-result                     握手后打印结果并退出\n"
     "       --expect-frame [ms]                  等第一帧画面，默认 15000 ms\n"
@@ -23,6 +25,8 @@ const char *kUsage =
     "       --send-file <path>                   把本地文件发给对端\n"
     "       --hold-token <ms>                    持有操作权并保持 N ms\n"
     "     可选：--send-wait <ms>（默认 400）、--token-wait <ms>（默认 2000）\n"
+    "     口令建议走 --password-stdin（从标准输入读一行）：位置口令会留在命令行 /\n"
+    "     脚本里，同机其他进程能读到。\n"
     "  lanrdp --cursor-pos                      打印当前光标位置后退出\n"
     "  lanrdp --inject-local <nx> <ny>          不经网络，直接向本机注入一次鼠标移动\n"
     "  [--log-file <path>]                      任意模式可加：日志落盘到指定文件\n"
@@ -68,6 +72,10 @@ CliParseResult parseCliArgs(const QStringList &args)
 
     QString error;
 
+    // 口令是否走 stdin（`--password-stdin`）。预扫描一次：`--host` / `--connect`
+    // 处理到时才知道「后面那个词是口令还是下一个选项」。
+    const bool wantsStdin = args.contains(QLatin1String("--password-stdin"));
+
     for (int i = 1; i < args.size() && error.isEmpty(); ++i) {
         const QString a = args.at(i);
 
@@ -81,10 +89,10 @@ CliParseResult parseCliArgs(const QStringList &args)
         };
 
         if (a == QLatin1String("--host")) {
-            const QString *portText     = nextValue();
-            const QString *passwordText = nextValue();
-            if (!portText || !passwordText) {
-                error = QStringLiteral("--host 需要 <port> <password> 两个取值");
+            const QString *portText = nextValue();
+            if (!portText) {
+                error = QStringLiteral("--host 需要 <port> <password> 两个取值"
+                                       "（口令可用 --password-stdin 从标准输入读）");
                 break;
             }
             o.hostMode = true;
@@ -92,19 +100,35 @@ CliParseResult parseCliArgs(const QStringList &args)
                 error = QStringLiteral("--host 的端口非法：%1").arg(*portText);
                 break;
             }
-            // 与对话框同一条规则（app/PasswordPolicy.h）。这里必须拦：此模式不开窗口，
-            // 让它过去的话 startHost 会拒绝、而进程仍在 app.exec() 里空转。
-            if (!isValidPassword(*passwordText)) {
-                error = QStringLiteral(
-                    "--host 的口令至少 6 位，且只能用英文字母、数字和符号");
-                break;
+            if (wantsStdin) {
+                // 位置口令与 --password-stdin 同时给 = 歧义，直接报错。
+                if (i + 1 < args.size() && !args.at(i + 1).startsWith(QLatin1String("--"))) {
+                    error = QStringLiteral(
+                        "--host 已经给了位置口令，不能同时使用 --password-stdin");
+                    break;
+                }
+                o.passwordStdin = true;
+            } else {
+                const QString *passwordText = nextValue();
+                if (!passwordText) {
+                    error = QStringLiteral("--host 需要 <port> <password> 两个取值"
+                                           "（口令可用 --password-stdin 从标准输入读）");
+                    break;
+                }
+                // 与对话框同一条规则（app/PasswordPolicy.h）。这里必须拦：此模式不开窗口，
+                // 让它过去的话 startHost 会拒绝、而进程仍在 app.exec() 里空转。
+                if (!isValidPassword(*passwordText)) {
+                    error = QStringLiteral(
+                        "--host 的口令至少 6 位，且只能用英文字母、数字和符号");
+                    break;
+                }
+                o.password = *passwordText;
             }
-            o.password = *passwordText;
         } else if (a == QLatin1String("--connect")) {
             const QString *endpointText = nextValue();
-            const QString *passwordText = nextValue();
-            if (!endpointText || !passwordText) {
-                error = QStringLiteral("--connect 需要 <ip:port> <password> 两个取值");
+            if (!endpointText) {
+                error = QStringLiteral("--connect 需要 <ip:port> <password> 两个取值"
+                                       "（口令可用 --password-stdin 从标准输入读）");
                 break;
             }
             o.connectMode = true;
@@ -118,7 +142,22 @@ CliParseResult parseCliArgs(const QStringList &args)
             } else {
                 o.peerHost = *endpointText;
             }
-            o.password = *passwordText;
+            if (wantsStdin) {
+                if (i + 1 < args.size() && !args.at(i + 1).startsWith(QLatin1String("--"))) {
+                    error = QStringLiteral(
+                        "--connect 已经给了位置口令，不能同时使用 --password-stdin");
+                    break;
+                }
+                o.passwordStdin = true;
+            } else {
+                const QString *passwordText = nextValue();
+                if (!passwordText) {
+                    error = QStringLiteral("--connect 需要 <ip:port> <password> 两个取值"
+                                           "（口令可用 --password-stdin 从标准输入读）");
+                    break;
+                }
+                o.password = *passwordText;
+            }
         } else if (a == QLatin1String("--expect-frame")) {
             o.expectFrameMs = 15000;
             // 取值可选：后面若跟着纯数字就吃掉，否则（如 `--quiet`）保留默认。
@@ -247,6 +286,8 @@ CliParseResult parseCliArgs(const QStringList &args)
                            << QStringLiteral(" bps（收到：") << *text << QStringLiteral("）");
         } else if (a == QLatin1String("--quiet")) {
             o.quiet = true;
+        } else if (a == QLatin1String("--password-stdin")) {
+            o.passwordStdin = true;
         } else if (a == QLatin1String("--quit-on-result")) {
             o.quitOnResult = true;
         } else {
@@ -266,6 +307,13 @@ CliParseResult parseCliArgs(const QStringList &args)
     if (o.hostMode && o.connectMode) {
         r.ok    = false;
         r.error = QStringLiteral("--host 与 --connect 不能同时使用");
+        return r;
+    }
+
+    // --password-stdin 只在「要密码的角色」下有去处；单给毫无意义。
+    if (o.passwordStdin && !o.hostMode && !o.connectMode) {
+        r.ok    = false;
+        r.error = QStringLiteral("--password-stdin 只能与 --host 或 --connect 一起使用");
         return r;
     }
 

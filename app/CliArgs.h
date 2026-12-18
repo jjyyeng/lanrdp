@@ -19,6 +19,8 @@ struct CliOptions
     bool quitOnResult  = false;
     bool hostMode      = false;
     bool connectMode   = false;
+    // 口令从标准输入读一行（`--password-stdin`），不出现在 argv 里。
+    bool passwordStdin = false;
     bool cursorPosOnly = false;
     bool injectLocal   = false;
     bool sendInput     = false;

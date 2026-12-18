@@ -22,6 +22,10 @@ private slots:
     void mouseWheelCarriesPosition();
     // 长度护栏：3 字节的旧布局必须被拒（严格校验「不多不少」）
     void rejectsLegacyShortMousePayload();
+
+    // 文本直送（INPUT_TEXT，协议 v7）：UTF-16 码元往返 + 长度护栏
+    void roundTripsInputText();
+    void rejectsInvalidInputTextPayload();
 };
 
 void TestInputEvent::roundTripsMouseMove()
@@ -204,6 +208,51 @@ void TestInputEvent::rejectsLegacyShortMousePayload()
     QByteArray tooLong = lanrdp::encodeInputEvent(wheel);
     tooLong.append('\0');
     QVERIFY(!lanrdp::decodeInputEvent(tooLong).has_value());
+}
+
+void TestInputEvent::roundTripsInputText()
+{
+    const QString    text    = QStringLiteral("Hello, 中文！😀");
+    const QByteArray payload = lanrdp::encodeInputText(text);
+    QVERIFY(!payload.isEmpty());
+    // 2 字节 count + 每 UTF-16 码元 2 字节（代理对算两个码元，不按字素合并）
+    QCOMPARE(payload.size(), 2 + text.size() * 2);
+
+    const auto decoded = lanrdp::decodeInputText(payload);
+    QVERIFY(decoded.has_value());
+    QCOMPARE(*decoded, text);
+}
+
+void TestInputEvent::rejectsInvalidInputTextPayload()
+{
+    // 编码侧：空串与超过上限都拒（返回空 QByteArray 即失败信号）
+    QVERIFY(lanrdp::encodeInputText(QString()).isEmpty());
+    QVERIFY(lanrdp::encodeInputText(
+                QString(int(lanrdp::kMaxInputTextUnits) + 1, QLatin1Char('a')))
+                .isEmpty());
+    // 恰好上限可以编码
+    const QString maxText(int(lanrdp::kMaxInputTextUnits), QLatin1Char('a'));
+    QCOMPARE(lanrdp::encodeInputText(maxText).size(),
+             2 + int(lanrdp::kMaxInputTextUnits) * 2);
+
+    // 解码侧：空 / 只有 1 字节 / count=0 / 少一字节 / 多一字节 / count 超上限全部拒
+    QVERIFY(!lanrdp::decodeInputText(QByteArray()).has_value());
+    QVERIFY(!lanrdp::decodeInputText(QByteArray(1, '\0')).has_value());
+
+    QByteArray zeroCount;
+    zeroCount.append('\0');
+    zeroCount.append('\0');
+    QVERIFY(!lanrdp::decodeInputText(zeroCount).has_value());
+
+    const QByteArray ok = lanrdp::encodeInputText(QStringLiteral("AB"));
+    QVERIFY(!lanrdp::decodeInputText(ok.left(ok.size() - 1)).has_value());
+    QVERIFY(!lanrdp::decodeInputText(ok + '\0').has_value());
+
+    QByteArray over;
+    over.append(char(0x01));   // 0x1001 = 4097，超过 kMaxInputTextUnits
+    over.append(char(0x10));
+    over.append(QByteArray(int(lanrdp::kMaxInputTextUnits) * 2 + 2, '\0'));
+    QVERIFY(!lanrdp::decodeInputText(over).has_value());
 }
 
 QTEST_GUILESS_MAIN(TestInputEvent)

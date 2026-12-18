@@ -47,6 +47,16 @@ public:
     void    setMaxFileSize(quint64 bytes) { maxFileSize_ = bytes; }
     quint64 maxFileSize() const { return maxFileSize_; }
 
+    // 单条连接（一个来源）的**累计**接收上限：按已成功收完的文件大小累计，
+    // 超过后新 HEADER 在建文件之前就拒收。默认 8 GiB（单文件 4 GiB 的 2 倍）。
+    // 失败 / 被打断 / 超时的传输不占额度（残file已被删掉，没占磁盘）。
+    // 断开该来源（abort(Source)）或整机停机（abort()）时计数清零；0 表示不限制。
+    void    setMaxSessionBytes(quint64 bytes) { maxSessionBytes_ = bytes; }
+    quint64 maxSessionBytes() const { return maxSessionBytes_; }
+    static constexpr quint64 kDefaultMaxSessionBytes = 8ull * 1024 * 1024 * 1024;
+    // 某来源已成功接收的累计字节数（测试与 UI 用）。
+    quint64 sessionReceivedBytes(Source from) const;
+
     // 单笔传输的「无数据块」超时。对端发来 HEADER 之后就不再发块（却照常回心跳，
     // 死链判定把任何字节都当活性）时，靠它把这一笔收掉 —— 否则文件句柄被长期占住、
     // 磁盘上留一个 0 字节目标文件、UI 停在「接收中」，而**下一次正常传输还会静默
@@ -113,6 +123,7 @@ private:
     void handleHeader(Source from, const QByteArray &payload);
     void handleChunk(Source from, const QByteArray &payload);
     void handleEnd(Source from, const QByteArray &payload);
+    void handleCancel(Source from, const QByteArray &payload);
 
     // （重新）武装某来源的无块超时；transferTimeoutMs_ <= 0 时不动作。
     void armTransferTimeout(Source from);
@@ -126,8 +137,11 @@ private:
     // QCryptographicHash，既不可拷贝也不可移动，而 Qt6 的 QHash 在扩容时
     // 要求 value 可拷贝。std::unordered_map 以 node 为单位分配，无此要求。
     std::unordered_map<Source, std::unique_ptr<Transfer>> transfers_;
+    // 每个来源已成功接收的累计字节数（键同样是不透明 Source，随 abort 清理）。
+    std::unordered_map<Source, quint64>                   sessionReceived_;
     QString                                 downloadDir_;
     quint64                                 maxFileSize_ = 4ull * 1024 * 1024 * 1024;
+    quint64                                 maxSessionBytes_ = kDefaultMaxSessionBytes;
     int                                     transferTimeoutMs_ = kDefaultTransferTimeoutMs;
 };
 

@@ -209,6 +209,47 @@ bool injectEvent(const InputEvent &event, const QRect &monitorRect, const QRect 
     return applyInjection(planInjection(event, monitorRect, virtualDesktop));
 }
 
+QVector<TextStroke> textStrokes(const QString &text)
+{
+    QVector<TextStroke> strokes;
+    strokes.reserve(int(text.size()) * 2);
+    const ushort *units = text.utf16();
+    for (qsizetype i = 0; i < text.size(); ++i) {
+        strokes.append(TextStroke{static_cast<std::uint16_t>(units[i]), false});
+        strokes.append(TextStroke{static_cast<std::uint16_t>(units[i]), true});
+    }
+    return strokes;
+}
+
+bool injectText(const QString &text)
+{
+    if (text.isEmpty())
+        return true;
+
+    const QVector<TextStroke> strokes = textStrokes(text);
+    // 分批提交：一次塞几千个 INPUT 没必要，也免得 SendInput 被拒后整段丢掉。
+    // 每批 32 个码元（64 针），批与批之间顺序不受影响（SendInput 按调用顺序入队）。
+    constexpr int kStrokesPerCall = 64;
+    for (int start = 0; start < strokes.size(); start += kStrokesPerCall) {
+        const int n = qMin(kStrokesPerCall, int(strokes.size()) - start);
+        QVector<INPUT> inputs;
+        inputs.reserve(n);
+        for (int i = 0; i < n; ++i) {
+            const TextStroke &stroke = strokes.at(start + i);
+            INPUT input{};
+            input.type       = INPUT_KEYBOARD;
+            input.ki.wVk     = 0;   // Unicode 模式 wVk 必须为 0
+            input.ki.wScan   = static_cast<WORD>(stroke.codeUnit);
+            input.ki.dwFlags = KEYEVENTF_UNICODE | (stroke.keyUp ? KEYEVENTF_KEYUP : 0);
+            inputs.append(input);
+        }
+        const UINT sent = ::SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+        if (sent != static_cast<UINT>(inputs.size()))
+            return false;
+    }
+    return true;
+}
+
 bool releaseAllMouseButtons()
 {
     // 三针一次提交：**不要**带 MOUSEEVENTF_MOVE/ABSOLUTE —— 松开事件只关心键，

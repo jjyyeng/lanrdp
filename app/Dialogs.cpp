@@ -16,14 +16,19 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
+#include <QShortcut>
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include <utility>
+
 #include "net/Discovery.h"
+#include "protocol/InputEvent.h"
 
 namespace lanrdp {
 
@@ -576,6 +581,87 @@ void ConnectDialog::accept()
 }
 
 // ---------------------------------------------------------------------------
+// 【发送文字】（文本直送）
+// ---------------------------------------------------------------------------
+
+TextSendDialog::TextSendDialog(Sender sender, QWidget *parent)
+    : QDialog(parent)
+    , sender_(std::move(sender))
+{
+    setWindowTitle(tr("发送文字"));
+    setMinimumWidth(kDialogMinWidth);
+
+    auto *hint = new QLabel(
+        tr("文字会直接发送到对方当前光标处，不经过对方输入法（支持中文与任意符号）。"), this);
+    hint->setObjectName(QStringLiteral("formHint"));
+    hint->setWordWrap(true);
+
+    edit_ = new QPlainTextEdit(this);
+    edit_->setObjectName(QStringLiteral("textSendEdit"));
+    edit_->setPlaceholderText(tr("在这里输入要发给对方的文字…"));
+    edit_->setMinimumHeight(110);
+    edit_->setToolTip(tr("按 Ctrl+Enter 发送；一次最多 %1 个字符。").arg(kMaxInputTextUnits));
+
+    error_ = new QLabel(this);
+    error_->setObjectName(QStringLiteral("textSendErrorHint"));
+    error_->setWordWrap(true);
+    error_->setVisible(false);   // 平时不占位；发送失败或内容不合规才出现
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    buttons->button(QDialogButtonBox::Ok)->setText(tr("发送"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
+    connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+
+    // 输入框里回车是换行；发送用 Ctrl+Enter（按钮默认键在 QPlainTextEdit 里抢不过回车）。
+    auto *shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Return")), this);
+    connect(shortcut, &QShortcut::activated, this, &TextSendDialog::accept);
+
+    // 一开始改字就把上一轮的失败提示收起来。
+    connect(edit_, &QPlainTextEdit::textChanged, this, [this] { error_->setVisible(false); });
+
+    auto *box = new QVBoxLayout(this);
+    box->addWidget(hint);
+    box->addWidget(edit_);
+    box->addWidget(error_);
+    box->addWidget(buttons);
+}
+
+QString TextSendDialog::text() const
+{
+    return edit_ ? edit_->toPlainText() : QString();
+}
+
+void TextSendDialog::accept()
+{
+    const QString content = text();
+    if (content.isEmpty()) {
+        error_->setText(tr("请先输入要发送的文字。"));
+        error_->setVisible(true);
+        edit_->setFocus();
+        return;
+    }
+    if (content.size() > int(kMaxInputTextUnits)) {
+        error_->setText(tr("一次最多发送 %1 个字符（当前 %2 个）。")
+                            .arg(kMaxInputTextUnits)
+                            .arg(content.size()));
+        error_->setVisible(true);
+        edit_->setFocus();
+        return;
+    }
+    if (sender_) {
+        const QString failure = sender_(content);
+        if (!failure.isEmpty()) {
+            error_->setText(failure);
+            error_->setVisible(true);
+            edit_->setFocus();
+            return;
+        }
+    }
+    QDialog::accept();
+}
+
+// ---------------------------------------------------------------------------
 // 【设置…】
 // ---------------------------------------------------------------------------
 
@@ -589,6 +675,10 @@ SettingsDialog::SettingsDialog(const Config &initial, QWidget *parent)
     autoReconnect_ = new QCheckBox(tr("断线自动重连"), this);
     autoReconnect_->setObjectName(QStringLiteral("autoReconnectCheck"));
     autoReconnect_->setChecked(initial.autoReconnect);
+
+    clipboard_ = new QCheckBox(tr("同步剪贴板"), this);
+    clipboard_->setObjectName(QStringLiteral("clipboardCheck"));
+    clipboard_->setChecked(initial.clipboardSync);
 
     audio_ = new QCheckBox(tr("接收对方声音"), this);
     audio_->setObjectName(QStringLiteral("audioCheck"));
@@ -610,13 +700,39 @@ SettingsDialog::SettingsDialog(const Config &initial, QWidget *parent)
     input_->setObjectName(QStringLiteral("inputCheck"));
     input_->setChecked(initial.inputEnabled);
 
+    // 发送限速：预设档位（不自定义），0 = 不限。它不是开关，单占一行「标签 + 下拉」。
+    auto *rateRow   = new QHBoxLayout;
+    auto *rateLabel = new QLabel(tr("发送限速"), this);
+    rateLabel->setObjectName(QStringLiteral("sendRateLimitLabel"));
+    rateLimit_ = new QComboBox(this);
+    rateLimit_->setObjectName(QStringLiteral("sendRateLimitCombo"));
+    rateLimit_->addItem(tr("不限"), QVariant::fromValue<qulonglong>(0));
+    const std::pair<const char *, qulonglong> presets[] = {
+        {"10 MB/s", 10ull * 1024 * 1024},
+        {"5 MB/s", 5ull * 1024 * 1024},
+        {"2 MB/s", 2ull * 1024 * 1024},
+        {"1 MB/s", 1ull * 1024 * 1024},
+        {"512 KB/s", 512ull * 1024},
+    };
+    for (const auto &preset : presets)
+        rateLimit_->addItem(QString::fromLatin1(preset.first),
+                            QVariant::fromValue<qulonglong>(preset.second));
+    int rateIndex = rateLimit_->findData(QVariant::fromValue<qulonglong>(initial.sendRateLimit));
+    if (rateIndex < 0) {
+        // 手改 ini 成了一个不在预设里的值：照着它补一项，免得一开设置就被改回「不限」。
+        rateLimit_->addItem(QStringLiteral("%1 KB/s").arg(initial.sendRateLimit / 1024),
+                            QVariant::fromValue<qulonglong>(initial.sendRateLimit));
+        rateIndex = rateLimit_->count() - 1;
+    }
+    rateLimit_->setCurrentIndex(rateIndex);
+
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     buttons->button(QDialogButtonBox::Ok)->setText(tr("确定"));
     buttons->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
     connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
-    // 六个开关里只有「键鼠控制」不记住，这句是唯一必须留在界面上的说明 ——
+    // 七个开关里只有「键鼠控制」不记住，这句是唯一必须留在界面上的说明 ——
     // 它不是对某个选项的解释，而是对「例外」的声明：不说，用户会以为下次开程序
     // 自己昨天勾过的操作权限还在。
     auto *footnote = new QLabel(tr("以上设置会自动保存，键鼠控制除外。"), this);
@@ -632,11 +748,16 @@ SettingsDialog::SettingsDialog(const Config &initial, QWidget *parent)
     // 那是底部那句，它留着的理由与上面相反 —— 它不是解释控件，是例外声明。
     box->setSpacing(10);
     box->addWidget(autoReconnect_);
+    box->addWidget(clipboard_);
     box->addWidget(audio_);
     box->addWidget(tray_);
     box->addWidget(singleInstance_);
     box->addWidget(autoStart_);
     box->addWidget(input_);
+    rateRow->addWidget(rateLabel);
+    rateRow->addWidget(rateLimit_, 1);
+    box->addSpacing(4);
+    box->addLayout(rateRow);
     box->addSpacing(4);
     box->addWidget(footnote);
     box->addWidget(buttons);
@@ -646,11 +767,13 @@ SettingsDialog::Config SettingsDialog::config() const
 {
     Config c;
     c.autoReconnect  = autoReconnect_->isChecked();
+    c.clipboardSync  = clipboard_->isChecked();
     c.receiveAudio   = audio_->isChecked();
     c.trayResident   = tray_->isChecked();
     c.singleInstance = singleInstance_->isChecked();
     c.autoStart      = autoStart_->isChecked();
     c.inputEnabled   = input_->isChecked();
+    c.sendRateLimit  = rateLimit_->currentData().toULongLong();
     return c;
 }
 

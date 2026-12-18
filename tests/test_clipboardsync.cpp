@@ -97,6 +97,10 @@ private slots:
     void incompleteBatchIsDroppedOnTimeout();
     void strayFileDoesNotTouchClipboard();
     void mixedSelectionSendsOnlyFiles();
+
+    // 总开关（F-6）
+    void disabledSyncStopsBothDirections();
+    void disablingClearsPendingAndIncomingBatch();
 };
 
 void TestClipboardSync::localChangeIsSentOnce()
@@ -430,6 +434,102 @@ void TestClipboardSync::mixedSelectionSendsOnlyFiles()
                 {QUrl::fromLocalFile(QDir(root).absoluteFilePath(QStringLiteral("sub")))})
                 .isEmpty());
     QVERIFY(lanrdp::localFilesFromUrls({}).isEmpty());
+}
+
+// 关掉同步：两个方向都必须停，而且帧仍要「消费」掉（返回 true），
+// 不许漏给别的处理器，也不许改动本机剪贴板。重新打开后照常工作。
+void TestClipboardSync::disabledSyncStopsBothDirections()
+{
+    lanrdp::ClipboardSync sync;
+    FakeClipboardPort      port;
+    sync.setPort(&port);
+    QVector<lanrdp::Frame> out;
+    sync.setFrameSink([&out](const lanrdp::Frame &f) { out.append(f); });
+
+    QSignalSpy sentSpy(&sync, &lanrdp::ClipboardSync::sent);
+    QSignalSpy receivedSpy(&sync, &lanrdp::ClipboardSync::received);
+    QSignalSpy incomingSpy(&sync, &lanrdp::ClipboardSync::filesIncoming);
+
+    QVERIFY(sync.isEnabled());
+    sync.setEnabled(false);
+    QVERIFY(!sync.isEnabled());
+
+    // 本机复制文本：一帧都不发
+    port.userCopy(QStringLiteral("secret"));
+    QCOMPARE(sentSpy.count(), 0);
+    QVERIFY(out.isEmpty());
+
+    // 收到远端文本：吞掉，但不写本机剪贴板
+    lanrdp::Frame text;
+    text.type    = static_cast<std::uint8_t>(lanrdp::FrameType::ClipboardText);
+    text.payload = *lanrdp::encodeClipboardText(QStringLiteral("remote-secret"));
+    QVERIFY(sync.handleFrame(text));
+    QCOMPARE(receivedSpy.count(), 0);
+    QCOMPARE(port.writeCount, 0);
+    QCOMPARE(port.text(), QStringLiteral("secret"));
+
+    // 非剪贴板帧仍交回上层处理
+    lanrdp::Frame other;
+    other.type = static_cast<std::uint8_t>(lanrdp::FrameType::Heartbeat);
+    QVERIFY(!sync.handleFrame(other));
+
+    // 本机复制文件：不记待发、不点亮按钮
+    port.userCopyFiles({QStringLiteral("C:/tmp/a.txt")});
+    QVERIFY(sync.pendingLocalFiles().isEmpty());
+
+    // 收到远端文件清单：不开始凑批
+    lanrdp::Frame files;
+    files.type    = static_cast<std::uint8_t>(lanrdp::FrameType::ClipboardFiles);
+    files.payload = *lanrdp::encodeClipboardFiles({QStringLiteral("a.txt")});
+    QVERIFY(sync.handleFrame(files));
+    QCOMPARE(incomingSpy.count(), 0);
+    QCOMPARE(sync.pendingFileCount(), 0);
+
+    // 重新打开：发送与接收都恢复
+    sync.setEnabled(true);
+    port.userCopy(QStringLiteral("after"));
+    QCOMPARE(sentSpy.count(), 1);
+    QCOMPARE(out.size(), 1);
+
+    lanrdp::Frame text2;
+    text2.type    = static_cast<std::uint8_t>(lanrdp::FrameType::ClipboardText);
+    text2.payload = *lanrdp::encodeClipboardText(QStringLiteral("remote-after"));
+    QVERIFY(sync.handleFrame(text2));
+    QCOMPARE(receivedSpy.count(), 1);
+    QCOMPARE(port.text(), QStringLiteral("remote-after"));
+}
+
+// 关闭瞬间：待发清掉（按钮要熄灭）且未凑齐的批作废；之后落盘的文件不许再写剪贴板。
+void TestClipboardSync::disablingClearsPendingAndIncomingBatch()
+{
+    lanrdp::ClipboardSync sync;
+    FakeClipboardPort      port;
+    sync.setPort(&port);
+    QSignalSpy pendingSpy(&sync, &lanrdp::ClipboardSync::pendingFilesChanged);
+    QSignalSpy receivedSpy(&sync, &lanrdp::ClipboardSync::filesReceived);
+
+    port.userCopyFiles({QStringLiteral("C:/tmp/a.txt")});
+    QCOMPARE(pendingSpy.count(), 1);
+    QCOMPARE(sync.pendingLocalFiles().size(), 1);
+
+    lanrdp::Frame files;
+    files.type    = static_cast<std::uint8_t>(lanrdp::FrameType::ClipboardFiles);
+    files.payload = *lanrdp::encodeClipboardFiles(
+        {QStringLiteral("a.txt"), QStringLiteral("b.txt")});
+    QVERIFY(sync.handleFrame(files));
+    QCOMPARE(sync.pendingFileCount(), 2);
+
+    sync.setEnabled(false);
+    QVERIFY(sync.pendingLocalFiles().isEmpty());
+    QCOMPARE(pendingSpy.count(), 2);   // 清空必须通知界面（按钮熄灭）
+    QCOMPARE(sync.pendingFileCount(), 0);
+
+    // 关闭之后才落盘的文件不该继续凑批、也不该写剪贴板
+    sync.noteReceivedFile(QStringLiteral("C:/recv/a.txt"));
+    QCOMPARE(receivedSpy.count(), 0);
+    QCOMPARE(port.filesWriteCount, 0);
+    // 剪贴板里原本那批不动（关闭不是「清空本机剪贴板」）
+    QCOMPARE(port.files(), (QStringList{QStringLiteral("C:/tmp/a.txt")}));
 }
 
 QTEST_GUILESS_MAIN(TestClipboardSync)

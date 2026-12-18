@@ -43,12 +43,22 @@ constexpr int kMaxDecoderOpenFailures = 3;
 ClientConnection::ClientConnection(QObject *parent)
     : QObject(parent)
 {
+    qRegisterMetaType<lanrdp::CursorShape>("lanrdp::CursorShape");
+
     // 发送队列：传输 id 的随机起点、串行排队、失败整批放弃都在它里面。
     fileQueue_ = new FileSendQueue(this);
     connect(fileQueue_, &FileSendQueue::started, this, &ClientConnection::fileStarted);
     connect(fileQueue_, &FileSendQueue::progress, this, &ClientConnection::fileProgress);
     connect(fileQueue_, &FileSendQueue::finished, this, &ClientConnection::fileFinished);
     connect(fileQueue_, &FileSendQueue::logMessage, this, &ClientConnection::logMessage);
+    connect(fileQueue_, &FileSendQueue::skippedEmptyFiles, this,
+            [this](int count, bool anyLeft) {
+                const QString text =
+                    anyLeft ? tr("已跳过 %1 个空文件（0 字节无法传输）").arg(count)
+                            : tr("没有可发送的文件：选中的都是空文件（已跳过 %1 个）").arg(count);
+                emit logMessage(text);
+                emit statusMessage(text);
+            });
 
     // 收到的文件默认落「下载」目录：对方推过来的东西不该散落在当前工作目录
     //（从快捷方式启动时那是 exe 所在目录，往往不可写）。
@@ -254,11 +264,15 @@ void ClientConnection::teardown()
         emit tokenChanged(false);
     }
     tokenRequested_ = false;  // 新会话重新申请，别被上一次的状态卡住
+    tokenRetryCooldown_.invalidate();
 
     // 屏列表属于「这条连接的那台机器」：换一台 / 重连之后必须当没收到过，
     // 否则条上【屏幕】会拿上一台的列表去显示（数量对不上时直接崩在越界上）。
     hasScreenList_ = false;
     screenList_    = lanrdp::ScreenList();
+
+    // 远程光标叠层属于「这条连接的那台机器」，断连即收起（位置 / 形状都不该留着）。
+    emit cursorReset();
 
     // 发送器绑定在旧的 session 上，必须先中止并解绑
     if (fileQueue_) {
@@ -357,10 +371,11 @@ void ClientConnection::onSocketDisconnected()
 
 void ClientConnection::requestToken()
 {
-    // 已有请求在途时不再发（幂等）：输入事件逐条来，未持令牌时每条都会走到这里，
-    // 不设这个闩就会一帧一条 TokenReq 刷屏 —— 被控端每条都回一条拒绝日志，
-    // 实测能被刷成一个按键几万行。对端解锁不会主动告知，所以保留「点一下重试」的入口。
-    if (!session_ || !ready_ || hasToken_ || tokenRequested_)
+    // 已有请求在途 / 刚被拒还在冷却时不再发（幂等）：输入事件逐条来，
+    // 未持令牌时每条都会走到这里；不设这两道闩就会一帧一条 TokenReq 刷屏，
+    // 被控端每条都要回一帧 TokenRelease 并记日志。对端解锁不会主动告知，
+    // 所以冷却结束后仍保留「点一下重试」的入口。
+    if (!session_ || !ready_ || hasToken_ || tokenRequested_ || tokenCooldownActive())
         return;
     tokenRequested_ = true;
     session_->sendFrame(static_cast<std::uint8_t>(FrameType::TokenReq));
@@ -409,6 +424,32 @@ void ClientConnection::sendInput(const InputEvent &event, bool force)
 
     session_->sendFrame(static_cast<std::uint8_t>(FrameType::InputEvent), encodeInputEvent(event));
     emit inputSent(static_cast<int>(event.kind));
+}
+
+bool ClientConnection::sendText(const QString &text)
+{
+    if (!session_ || !ready_)
+        return false;
+
+    const QByteArray payload = encodeInputText(text);
+    if (payload.isEmpty())
+        return false;   // 空串或超过上限（encodeInputText 的契约）
+
+    // 文本直送也是键鼠输入：总开关关着就不发，与普通按键同一道闸。
+    if (!inputEnabled_) {
+        emit logMessage(QStringLiteral("键鼠控制未开启，文字没有发送"));
+        return false;
+    }
+
+    if (!hasToken_) {
+        requestToken();
+        emit logMessage(QStringLiteral("发送文字需要操作权：已申请，取得后再发送"));
+        return false;
+    }
+
+    session_->sendFrame(static_cast<std::uint8_t>(FrameType::InputText), payload);
+    emit logMessage(QStringLiteral("已向对方发送 %1 个字").arg(text.size()));
+    return true;
 }
 
 void ClientConnection::bindFileQueue()
@@ -513,6 +554,23 @@ bool ClientConnection::sendClipboardFiles(const QStringList &paths)
     return fileQueue_->enqueueClipboardBatch(paths);
 }
 
+void ClientConnection::cancelFileSend()
+{
+    if (fileQueue_)
+        fileQueue_->cancel();
+}
+
+bool ClientConnection::sendingFiles() const
+{
+    return fileQueue_ && fileQueue_->busy();
+}
+
+void ClientConnection::setSendRateLimitBytesPerSecond(quint64 bytesPerSec)
+{
+    if (fileQueue_)
+        fileQueue_->setRateLimitBytesPerSecond(bytesPerSec);
+}
+
 // ---------------------------------------------------------------------------
 // 收帧总入口
 // ---------------------------------------------------------------------------
@@ -538,6 +596,7 @@ void ClientConnection::handleFrame(const Frame &frame)
     // 输入令牌
     if (type == static_cast<std::uint8_t>(FrameType::TokenGrant)) {
         tokenRequested_ = false;
+        tokenRetryCooldown_.invalidate();
         if (!hasToken_) {
             hasToken_ = true;
             emit tokenChanged(true);
@@ -553,7 +612,10 @@ void ClientConnection::handleFrame(const Frame &frame)
             emit tokenChanged(false);
             emit logMessage(QStringLiteral("操作权已被对方收回（机主收回或空闲自动让出）"));
         }
-        tokenRequested_ = false;  // 下一次输入事件会重新申请一次（主动收回后点一下即可拿回）
+        tokenRequested_ = false;
+        // 无论「被收回」还是「申请被拒」，都先冷却一小段：否则紧接着的每个按键 /
+        // 鼠标事件都会立刻再发 TokenReq（被拒时形成申请→拒→申请的死循环）。
+        tokenRetryCooldown_.start();
         return;
     }
 
@@ -608,6 +670,22 @@ void ClientConnection::handleFrame(const Frame &frame)
         screenList_    = *list;
         hasScreenList_ = true;
         emit screenListChanged(screenList_);
+        return;
+    }
+
+    // 远端光标（v8）：位置与形状都是「被控端状态」，坏载荷静默丢弃。
+    if (type == static_cast<std::uint8_t>(FrameType::CursorPos)) {
+        const auto pos = decodeCursorPos(frame.payload);
+        if (!pos)
+            return;
+        emit cursorPosChanged(pos->visible, pos->nx, pos->ny);
+        return;
+    }
+    if (type == static_cast<std::uint8_t>(FrameType::CursorShape)) {
+        const auto shape = decodeCursorShape(frame.payload);
+        if (!shape)
+            return;
+        emit cursorShapeChanged(*shape);
         return;
     }
 
@@ -804,6 +882,7 @@ void ClientConnection::onHeartbeatTick()
 }
 
 // 排一次重连：退避 1 → 2 → 4 → 8 → 16 → 30 s 封顶，成功后由握手回调清零。
+// 连续 maxReconnectAttempts_ 次仍失败就停下（见函数内），等用户点【重连】。
 // 幂等 —— 一次断线可能同时触发 errorOccurred 与 disconnected，只排一次。
 void ClientConnection::scheduleReconnect()
 {
@@ -811,6 +890,19 @@ void ClientConnection::scheduleReconnect()
         return;
     if (reconnectPending())
         return;
+
+    // 连续失败到上限就停手：无限重试既不会更聪明，也只会每 30 s 刷一屏日志。
+    // 用户仍可点【重连】—— 那走 connectTo()，会把计数清零重新开始。
+    if (maxReconnectAttempts_ > 0 && reconnectAttempt_ >= maxReconnectAttempts_) {
+        const QString msg = QStringLiteral(
+            "自动重连已停止：已连续尝试 %1 次仍未成功，请检查网络后点【重连】")
+            .arg(reconnectAttempt_);
+        emit logMessage(msg);
+        emit statusMessage(tr("自动重连已停止（%1 次仍未成功），请检查网络后点【重连】")
+                               .arg(reconnectAttempt_));
+        emit stateChanged();
+        return;
+    }
 
     const int shift   = std::min(reconnectAttempt_, 5);  // ×1,2,4,8,16,32
     const int delayMs = std::min(reconnectBaseDelayMs_ << shift, kReconnectMaxDelayMs);

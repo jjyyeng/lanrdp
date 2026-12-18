@@ -224,6 +224,11 @@ QString appReceiveAudioKey()
     return QStringLiteral("app/receiveAudio");
 }
 
+QString appClipboardSyncKey()
+{
+    return QStringLiteral("app/clipboardSync");
+}
+
 QString appTrayResidentKey()
 {
     return QStringLiteral("app/trayResident");
@@ -237,6 +242,11 @@ QString appSingleInstanceKey()
 QString appAutoStartKey()
 {
     return QStringLiteral("app/autoStart");
+}
+
+QString appSendRateLimitKey()
+{
+    return QStringLiteral("app/sendRateLimit");
 }
 
 // 三态读。`nullopt` = 这个键**从没存过**（首次运行，或是升级前的老 ini）。
@@ -264,6 +274,34 @@ bool SessionStore::saveAppSwitch(const QString &key, bool value)
 
     // 与语言 / 主题同规矩：QSettings 写回保留同一文件里的其他键，
     // 所以勾一下托盘不会把用户存好的端口、口令或主题冲掉。
+    QSettings ini(filePath_, QSettings::IniFormat);
+    ini.setValue(key, value);
+    ini.sync();
+    return ini.status() == QSettings::NoError;
+}
+
+std::optional<qint64> SessionStore::loadAppNumber(const QString &key) const
+{
+    if (!isEnabled() || key.isEmpty())
+        return std::nullopt;
+
+    const QSettings ini(filePath_, QSettings::IniFormat);
+    if (!ini.contains(key))
+        return std::nullopt;
+    bool ok = false;
+    const qint64 value = ini.value(key).toLongLong(&ok);
+    if (!ok || value < 0)
+        return std::nullopt;
+    return value;
+}
+
+bool SessionStore::saveAppNumber(const QString &key, qint64 value)
+{
+    if (!isEnabled() || key.isEmpty())
+        return false;
+    if (!ensureParentDir(filePath_))
+        return false;
+
     QSettings ini(filePath_, QSettings::IniFormat);
     ini.setValue(key, value);
     ini.sync();

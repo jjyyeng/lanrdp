@@ -33,6 +33,9 @@ private slots:
     void peerMappedIpv4StillMatchesSubnets();
     void peerIpv6UsesThePrefix();
     void peerWithoutAnySubnetAllowsOnlyLoopback();
+    // /0 不能被当成「匹配一切」（网卡掩码 0.0.0.0 时算出来就是 0）
+    void zeroPrefixSubnetDoesNotAllowEverything();
+    void localSubnetsNeverContainZeroPrefix();
 };
 
 void TestLanAddresses::virtualAdaptersAreRecognised()
@@ -215,6 +218,38 @@ void TestLanAddresses::peerWithoutAnySubnetAllowsOnlyLoopback()
 {
     QVERIFY(lanrdp::isPeerAllowed(QHostAddress::LocalHost, {}));
     QVERIFY(!lanrdp::isPeerAllowed(QHostAddress(QStringLiteral("192.168.1.7")), {}));
+}
+
+// 掩码 0.0.0.0 时算出的 prefix=0：按普通子网比较的话 maskIpv4(peer, 0)==0
+// 对任意 IPv4 恒真 ⇒ 入站来源过滤整体退化成 0.0.0.0/0，且日志看不出来。
+void TestLanAddresses::zeroPrefixSubnetDoesNotAllowEverything()
+{
+    const QList<lanrdp::LocalSubnet> zeroV4 = {subnet("0.0.0.0", 0)};
+    QVERIFY2(!lanrdp::isPeerAllowed(QHostAddress(QStringLiteral("10.0.0.7")), zeroV4),
+             "/0 不能把任意 IPv4 都放行");
+    QVERIFY2(!lanrdp::isPeerAllowed(QHostAddress(QStringLiteral("192.168.1.7")), zeroV4),
+             "/0 不能把任意 IPv4 都放行");
+    QVERIFY2(lanrdp::isPeerAllowed(QHostAddress::LocalHost, zeroV4),
+             "回环始终放行（与子网是否有效无关）");
+
+    const QList<lanrdp::LocalSubnet> zeroV6 = {subnet("::", 0)};
+    QVERIFY2(!lanrdp::isPeerAllowed(QHostAddress(QStringLiteral("2001:db8::1")), zeroV6),
+             "/0 不能把任意 IPv6 都放行");
+
+    // 正常子网仍照常放行（不能为了挡 /0 把合法子网也挡掉）
+    const QList<lanrdp::LocalSubnet> valid = {subnet("192.168.1.0", 24)};
+    QVERIFY(lanrdp::isPeerAllowed(QHostAddress(QStringLiteral("192.168.1.7")), valid));
+}
+
+void TestLanAddresses::localSubnetsNeverContainZeroPrefix()
+{
+    const QList<lanrdp::LocalSubnet> subnets = lanrdp::localSubnets();
+    for (const lanrdp::LocalSubnet &s : subnets) {
+        QVERIFY2(s.prefixLength > 0,
+                 qPrintable(QStringLiteral("出现了非法前缀：%1/%2")
+                                .arg(s.network.toString())
+                                .arg(s.prefixLength)));
+    }
 }
 
 QTEST_MAIN(TestLanAddresses)

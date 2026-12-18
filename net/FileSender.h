@@ -1,8 +1,10 @@
 #pragma once
 
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QObject>
 #include <QString>
+#include <QTimer>
 
 #include <cstdint>
 #include <memory>
@@ -33,6 +35,15 @@ public:
     // 主动中止（连接销毁前调用），会 emit 一次 finished(false, …)。
     void abort();
 
+    // 用户主动取消：先发一帧 FILE_CANCEL 让对端立刻清掉半截文件，再 conclude。
+    // 不是「传输中」时什么也不做。
+    void cancel();
+
+    // 发送速率上限（字节/秒，0 = 不限）。按块节流：信用不足时用单发定时器
+    // 等到下一块的额度够了再继续，不占事件循环自旋。对在途传输立即生效。
+    void    setRateLimitBytesPerSecond(quint64 bytesPerSec);
+    quint64 rateLimitBytesPerSecond() const { return rateBytesPerSec_; }
+
     bool       busy() const { return state_ == State::Sending; }
     QString    fileName() const { return name_; }
     quint64    totalBytes() const { return totalSize_; }
@@ -55,6 +66,8 @@ private:
     void pump();              // 在不超水位的前提下尽量多发包
     void scheduleNextPump();  // 排队一次 pump，把控制权还给事件循环
     void conclude(bool ok, const QString &message);
+    void sendCancelFrame();   // 发 FILE_CANCEL（连接可写时才发）
+    void refillCredit();      // 按速率把时间换算成可发字节额度
 
     Session                            *session_ = nullptr;
     State                               state_    = State::Idle;
@@ -68,6 +81,13 @@ private:
     QByteArray                          sha_;
     std::unique_ptr<QFile>              file_;
     std::unique_ptr<QCryptographicHash> hash_;
+
+    // 限速：credit_ 是「现在还能立即发多少字节」（可为负 = 欠账，等时间还）。
+    // 上限一块是为了保住突发上限 —— 刚启动或暂停很久后也只放行一块，不倾泻。
+    quint64       rateBytesPerSec_ = 0;
+    double        credit_          = 0.0;
+    QElapsedTimer rateClock_;
+    QTimer        rateTimer_;
 };
 
 } // namespace lanrdp

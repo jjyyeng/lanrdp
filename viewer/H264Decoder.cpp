@@ -2,6 +2,7 @@
 
 #include "common/ColorConvert.h"
 #include "common/MfRuntime.h"
+#include "protocol/H264Frame.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
@@ -101,11 +102,20 @@ struct H264Decoder::Impl
         outputReady = false;
     }
 
-    // 解码器把真实画面尺寸放在输出类型的 MF_MT_FRAME_SIZE 上
-    void applyOutputType(IMFMediaType *type)
+    // 解码器把真实画面尺寸放在输出类型的 MF_MT_FRAME_SIZE 上。
+    // 返回 false = 尺寸超上限 / 像素预算（lastError 已写），调用方必须停用本解码器。
+    bool applyOutputType(IMFMediaType *type)
     {
         UINT32 w = 0, h = 0;
         if (SUCCEEDED(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &w, &h)) && w > 0 && h > 0) {
+            // 帧头里的尺寸只是提示，MFT 可能回报更大的真实尺寸 —— 同样要过
+            // 协议层的尺寸上限与像素预算，不能只信头那一层检查。
+            if (!isValidH264Size(w, h)) {
+                lastError = QStringLiteral("解码输出尺寸 %1x%2 超出上限（单边 ≤ %3、像素 ≤ %4），拒绝分配")
+                                .arg(w).arg(h).arg(kH264MaxDimension).arg(kH264MaxPixels);
+                outputReady = false;
+                return false;
+            }
             framesizeWidth  = static_cast<int>(w);
             framesizeHeight = static_cast<int>(h);
         }
@@ -125,6 +135,7 @@ struct H264Decoder::Impl
                                 .arg(signedStride);
             }
         }
+        return true;
     }
 
     // 首帧输入后解码器才确定输出类型，此时会返回 MF_E_TRANSFORM_STREAM_CHANGE
@@ -136,7 +147,10 @@ struct H264Decoder::Impl
 
         const HRESULT hr = mft->SetOutputType(0, type, 0);
         if (SUCCEEDED(hr)) {
-            applyOutputType(type);
+            if (!applyOutputType(type)) {
+                type->Release();
+                return false;
+            }
             outputReady = true;
 
             // ⚠️ STREAM_CHANGE 后解码器可能已换尺寸 —— 输出样本参数必须**重查**。
@@ -358,6 +372,11 @@ bool H264Decoder::open(int width, int height)
         m_impl->lastError = QStringLiteral("宽高必须为正");
         return false;
     }
+    if (!isValidH264Size(static_cast<quint32>(width), static_cast<quint32>(height))) {
+        m_impl->lastError = QStringLiteral("宽高超出上限（单边 ≤ %1、像素 ≤ %2）：%3x%4")
+                                .arg(kH264MaxDimension).arg(kH264MaxPixels).arg(width).arg(height);
+        return false;
+    }
     if (!ensureMfRuntime()) {
         m_impl->lastError = QStringLiteral("MFStartup 失败");
         return false;
@@ -444,7 +463,11 @@ bool H264Decoder::open(int width, int height)
     // ---- 输出类型：能现在定就现在定，否则等首帧的 STREAM_CHANGE ----
     if (IMFMediaType *outType = firstTypeMatching(m_impl->mft, false, MFVideoFormat_NV12)) {
         if (SUCCEEDED(m_impl->mft->SetOutputType(0, outType, 0))) {
-            m_impl->applyOutputType(outType);
+            if (!m_impl->applyOutputType(outType)) {
+                outType->Release();
+                m_impl->releaseTransform();
+                return false;
+            }
             m_impl->outputReady = true;
         }
         outType->Release();
@@ -456,9 +479,13 @@ bool H264Decoder::open(int width, int height)
         m_impl->providesSamples = (streamInfo.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
         m_impl->outputBufferSize = streamInfo.cbSize > 0
                                        ? streamInfo.cbSize
-                                       : static_cast<DWORD>(width * height * 3 / 2 + 65536);
+                                       : static_cast<DWORD>(static_cast<quint64>(width)
+                                                                * static_cast<quint64>(height) * 3 / 2
+                                                            + 65536);
     } else {
-        m_impl->outputBufferSize = static_cast<DWORD>(width * height * 3 / 2 + 65536);
+        m_impl->outputBufferSize = static_cast<DWORD>(static_cast<quint64>(width)
+                                                          * static_cast<quint64>(height) * 3 / 2
+                                                      + 65536);
     }
 
     m_impl->mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);

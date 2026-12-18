@@ -8,6 +8,8 @@
 
 #include <memory>
 
+#include "protocol/Cursor.h"
+
 // 前置声明，避免把 d3d11/dxgi 头文件泄漏到调用方
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -48,6 +50,30 @@ struct MonitorInfo
     bool    isPrimary = false;
     QString name;             // 诊断用（"\\\\.\\DISPLAY1"），不参与任何判定
 };
+
+// 远端光标快照（协议 v8）：抓屏器从桌面复制帧的指针旁路取到的状态。
+// · valid    = 收到过有效指针更新（可视性 + 位置）
+// · shapeRev = 形状版本（0 = 尚未拿到形状）；形状变了才递增，推流侧据此只广播一次
+struct CursorSnapshot
+{
+    bool        valid    = false;
+    bool        visible  = false;
+    quint16     nx       = 0;
+    quint16     ny       = 0;
+    quint32     shapeRev = 0;
+    CursorShape shape;
+};
+
+// 把 DXGI 指针形状原始数据解码为 ARGB32 预乘 QImage（独立纯函数，便于用合成掩码单测）。
+//   type = DXGI_OUTDUPL_POINTER_SHAPE_TYPE 的值：
+//     1 MONOCHROME   1bpp 双掩码（AND 若干行 + XOR 若干行，MSB 优先）
+//     2 COLOR        32bpp BGRA 直通 alpha
+//     4 MASKED_COLOR 32bpp BGRA，alpha 0 = 覆盖 / 0xFF = 与屏幕异或
+// 非法 / 截断 / 未知类型返回空图。
+// ⚠️ 反色像素（单色 AND=1&XOR=1、掩码色 alpha=0xFF 且 RGB≠0）无法在透明图上精确表达，
+//    这里近似为不透明黑 —— 控制端叠加在缩放后的画面上，编码端拿不到被覆盖的像素。
+QImage decodeDxgiPointerShape(quint32 type, quint32 width, quint32 height, quint32 pitch,
+                              const QByteArray &pixels);
 
 // 基于 DXGI Desktop Duplication 的桌面抓屏（默认主显示器，可指定输出）。
 //
@@ -128,6 +154,9 @@ public:
     // 这条必须能报出来：用户只会在意「为什么没变快」，而显卡路径可能因驱动静默降级。
     QString nv12PathInfo() const;
 
+    // 远端光标快照（协议 v8）。没抓过帧 / 尚未收到指针更新时 valid=false。
+    CursorSnapshot cursorSnapshot() const;
+
 private:
     // 拿到一帧的 BGRA 纹理（已过格式校验）。成功时**调用方**负责
     // `texture->Release()` 与 `duplication_->ReleaseFrame()` —— 下游放帧时机不同。
@@ -153,6 +182,17 @@ private:
     // 只有真正走 captureNv12() 的机型才付这份显存（4K 约 25 MB）。
     std::unique_ptr<Nv12Converter> nv12_;
     QString                        pathNote_;   // 降级原因（见 nv12PathInfo()）
+
+    // ---- 远端光标状态（协议 v8）----
+    // 必须跨帧持久化：DXGI 只在 LastMouseUpdateTime != 0 的帧里给出有效 PointerPosition，
+    // 其余帧字段全 0；形状也只在变化时给（且开局几帧可能还没给出来）。
+    bool        cursorValid_    = false;
+    bool        cursorVisible_  = false;
+    quint16     cursorNx_       = 0;
+    quint16     cursorNy_       = 0;
+    bool        cursorShapeSet_ = false;
+    quint32     cursorShapeRev_ = 0;
+    CursorShape cursorShape_;
 };
 
 } // namespace lanrdp

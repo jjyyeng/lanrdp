@@ -223,6 +223,9 @@ void ScreenStreamer::addTarget(Session *session)
     if (!session || targets_.contains(session))
         return;
     targets_.append(session);
+    // 新接入的目标要先看到当前光标（位置 + 形状）—— 否则在桌面静止、
+    // 指针也不动时要等到有人碰鼠标才会出现。
+    cursorNeedsSync_.insert(session);
     // 新观看者的解码器是空的，必须尽快收到一个 IDR 才能出画面；
     // 否则要干等到下一个自然关键帧（可能好几秒）。
     forceKeyframe_ = true;
@@ -234,6 +237,7 @@ void ScreenStreamer::removeTarget(Session *session)
     congestedSinceMs_.remove(session);
     awaitingKeyframe_.remove(session);
     droppedTargets_.removeAll(session);
+    cursorNeedsSync_.remove(session);
 }
 
 void ScreenStreamer::clearTargets()
@@ -242,6 +246,8 @@ void ScreenStreamer::clearTargets()
     congestedSinceMs_.clear();
     awaitingKeyframe_.clear();
     droppedTargets_.clear();
+    cursorNeedsSync_.clear();
+    resetCursorState(false);
 }
 
 void ScreenStreamer::setOutputIndex(int index)
@@ -258,6 +264,9 @@ void ScreenStreamer::setOutputIndex(int index)
         delete capturer_;
         capturer_ = nullptr;
     }
+    // 光标归一化坐标是相对「被抓那块屏」的：换屏后旧坐标会画到新屏的错误位置，
+    // 先让控制端把指针隐藏，等新屏的第一拍重新建立。
+    resetCursorState(true);
 
     // ⚠️ 必须显式强制 IDR。encodeH264 只在「尺寸变了」时 dropEncoder()，
     // 两块屏分辨率相同时编码器完全不动 ⇒ 不强制的话换屏后第一帧是 P 帧，
@@ -276,15 +285,20 @@ void ScreenStreamer::requestKeyframe()
 }
 
 void ScreenStreamer::start()
-{    // 重新开始推送时不带着上一轮的退避余量。
+{
+    // 重新开始推送时不带着上一轮的退避余量。
     retryCooldown_ = 0;
-    if (!timer_->isActive())
+    if (!timer_->isActive()) {
+        // 上一轮记录的「已广播光标状态」可能已过期（换过屏 / 抓屏器重建过）。
+        resetCursorState(false);
         timer_->start(intervalMs_);
+    }
 }
 
 void ScreenStreamer::stop()
 {
     timer_->stop();
+    resetCursorState(false);
 }
 
 bool ScreenStreamer::isRunning() const
@@ -320,6 +334,11 @@ void ScreenStreamer::setPaused(bool paused)
         return;
 
     paused_ = paused;
+
+    // 遮挡期间连光标也不该再显示在控制端画面上（画面定格、指针位置却还在动很怪）：
+    // 先发一帧「不可见」再清空跟踪，恢复后第一拍重新建立并广播。
+    if (paused_)
+        resetCursorState(true);
 
     // 只处理「恢复」这一侧：暂停不需要做任何事（下一次 tick 自己就不干活了），
     // 而恢复必须强制 IDR —— 停发帧期间编码器的时间轴还在走，继续发 P 帧
@@ -506,6 +525,10 @@ CaptureStatus ScreenStreamer::dropCapturerAndReport(CaptureStatus status,
     delete capturer_;
     capturer_         = nullptr;
     capturePathNoted_ = false;
+
+    // 抓屏器作废 = 光标状态也作废（重建后位置 / 形状都要重新取）；
+    // 先让控制端收起旧指针，别停在最后一拍的位置上。
+    resetCursorState(true);
 
     if (error)
         *error = captureError;
@@ -740,6 +763,99 @@ void ScreenStreamer::sendH264Units(const QVector<H264EncodedFrame> &units, int w
     }
 }
 
+void ScreenStreamer::setCursorSource(CursorSource source)
+{
+    cursorSource_ = std::move(source);
+}
+
+// 清空「已广播」的光标跟踪。hideRemote=true 且之前确实广播过可见状态时，
+// 先向现有观众发一帧「不可见」—— 换屏 / 遮挡 / 抓屏失效后别让指针定在旧位置。
+void ScreenStreamer::resetCursorState(bool hideRemote)
+{
+    if (hideRemote && cursorPosKnown_ && cursorVisible_ && !targets_.isEmpty()) {
+        CursorPos hide;
+        hide.visible = false;
+        const QByteArray payload = encodeCursorPos(hide);
+        for (Session *target : std::as_const(targets_)) {
+            if (target)
+                target->sendFrame(static_cast<std::uint8_t>(FrameType::CursorPos), payload);
+        }
+    }
+    cursorPosKnown_   = false;
+    cursorVisible_    = false;
+    cursorNx_         = 0;
+    cursorNy_         = 0;
+    cursorShapeRev_   = 0;
+    cursorShapeCache_.clear();
+}
+
+void ScreenStreamer::pollCursor()
+{
+    CursorSnapshot snap;
+    if (cursorSource_) {
+        if (!cursorSource_(&snap))
+            return;
+    } else if (capturer_) {
+        snap = capturer_->cursorSnapshot();
+    } else {
+        return;
+    }
+    if (!snap.valid)
+        return;
+
+    const bool posChanged = !cursorPosKnown_ || snap.visible != cursorVisible_
+                            || snap.nx != cursorNx_ || snap.ny != cursorNy_;
+    if (posChanged) {
+        cursorPosKnown_ = true;
+        cursorVisible_  = snap.visible;
+        cursorNx_       = snap.nx;
+        cursorNy_       = snap.ny;
+
+        CursorPos pos;
+        pos.visible = cursorVisible_;
+        pos.nx      = cursorNx_;
+        pos.ny      = cursorNy_;
+        const QByteArray payload = encodeCursorPos(pos);
+        for (Session *target : std::as_const(targets_)) {
+            if (target)
+                target->sendFrame(static_cast<std::uint8_t>(FrameType::CursorPos), payload);
+        }
+    }
+
+    // 形状只在版本变化时编码 + 广播一次（像素数据 KiB 级，没必要每拍重编）。
+    if (snap.shapeRev != 0 && snap.shapeRev != cursorShapeRev_) {
+        const QByteArray payload = encodeCursorShape(snap.shape);
+        if (payload.isEmpty())
+            return;
+        cursorShapeRev_   = snap.shapeRev;
+        cursorShapeCache_ = payload;
+        for (Session *target : std::as_const(targets_)) {
+            if (target)
+                target->sendFrame(static_cast<std::uint8_t>(FrameType::CursorShape), payload);
+        }
+    }
+}
+
+void ScreenStreamer::syncCursorToNewTargets()
+{
+    const QSet<Session *> pending = cursorNeedsSync_;
+    cursorNeedsSync_.clear();
+    for (Session *session : pending) {
+        if (!session || !targets_.contains(session))
+            continue;
+        // 顺序：先形状再位置（位置可见时解码端立刻有形状可画）。
+        if (!cursorShapeCache_.isEmpty())
+            session->sendFrame(static_cast<std::uint8_t>(FrameType::CursorShape), cursorShapeCache_);
+        if (cursorPosKnown_) {
+            CursorPos pos;
+            pos.visible = cursorVisible_;
+            pos.nx      = cursorNx_;
+            pos.ny      = cursorNy_;
+            session->sendFrame(static_cast<std::uint8_t>(FrameType::CursorPos), encodeCursorPos(pos));
+        }
+    }
+}
+
 void ScreenStreamer::onTick()
 {
     // 性能打点：拍间隔在**所有早退路径之前**量 —— 「tick 有没有被别的活拖后」
@@ -759,6 +875,11 @@ void ScreenStreamer::onTick()
     // 没有发帧，积压只会往外排，这时候去判「谁太慢」纯属无中生有。
     if (paused_)
         return;
+
+    // 新接入的目标：先补发当前光标（与「这拍有没有新帧」无关；桌面静止时
+    // 下面会直接 return，不能把同步拖到下一次画面变化）。
+    if (!cursorNeedsSync_.isEmpty())
+        syncCursorToNewTargets();
 
     // 背压巡检先于抓帧：桌面静止时本 tick 可能拿不到新帧（下面直接 return），
     // 卡死的接收端不能因此逃过判定。
@@ -796,8 +917,12 @@ void ScreenStreamer::onTick()
         perfPath_ = needImage ? QStringLiteral("QImage") : QStringLiteral("NV12");
     }
 
-    if (status == CaptureStatus::NoNewFrame)
+    if (status == CaptureStatus::NoNewFrame) {
+        // 桌面静止时也把已缓存的指针状态同步出去（重置后要靠这一拍补发；
+        // 指针真的动了 DXGI 必然会出新帧，不会漏）。
+        pollCursor();
         return;
+    }
 
     // **不再「首次失败即 stop()」**。旧实现在这里 stop()，定时器一停
     // 就再也没有下一次机会 —— 被控端的画面在弹一次 UAC 之后永久冻结，只能重启程序。
@@ -812,6 +937,9 @@ void ScreenStreamer::onTick()
         captureInterrupted_ = false;
         emit captureResumed();
     }
+
+    // 光标旁路：这一拍拿到的指针状态有变化就广播（独立于画面帧，不重编码）。
+    pollCursor();
 
     if (needImage) {
         emit frameCaptured(frame);

@@ -91,6 +91,7 @@ void ScreenRenderer::setFrame(const QImage &frame)
 void ScreenRenderer::clear()
 {
     frame_ = QImage();
+    resetRemoteCursor();
     update();
 }
 
@@ -107,8 +108,8 @@ void ScreenRenderer::setInputEnabled(bool enabled)
     inputEnabled_ = enabled;
 
     if (enabled) {
-        setCursor(Qt::CrossCursor);
         setFocus(Qt::OtherFocusReason);
+        updateLocalCursorShape();
     } else {
         unsetCursor();
         // 关掉采集前先把按住的东西全松开 —— 否则远端那个键**永久按下**。
@@ -162,8 +163,81 @@ void ScreenRenderer::setStale(bool on)
     if (stale_ == on)
         return;
     stale_ = on;
+    updateLocalCursorShape();
     if (!frame_.isNull())
         update();   // 没画面时叠的层也画不出来，不必重绘
+}
+
+bool ScreenRenderer::remoteCursorDrawable() const
+{
+    return !stale_ && remoteCursorVisible_ && !remoteCursorShape_.isNull()
+           && remoteCursorNormW_ > 0 && remoteCursorNormH_ > 0;
+}
+
+void ScreenRenderer::updateLocalCursorShape()
+{
+    // 未启用输入时由 setInputEnabled 负责 unsetCursor：这里别把系统箭头改掉。
+    if (!inputEnabled_)
+        return;
+    if (remoteCursorDrawable())
+        setCursor(Qt::BlankCursor);
+    else
+        setCursor(Qt::CrossCursor);
+}
+
+void ScreenRenderer::setRemoteCursorPos(bool visible, quint16 nx, quint16 ny)
+{
+    if (remoteCursorVisible_ == visible && remoteCursorNx_ == nx && remoteCursorNy_ == ny)
+        return;
+    remoteCursorVisible_ = visible;
+    remoteCursorNx_      = nx;
+    remoteCursorNy_      = ny;
+    updateLocalCursorShape();
+    update();
+}
+
+void ScreenRenderer::setRemoteCursorShape(const QImage &shape, quint16 normW, quint16 normH)
+{
+    if (shape.isNull() || normW == 0 || normH == 0) {
+        remoteCursorShape_ = QImage();
+        remoteCursorNormW_ = 0;
+        remoteCursorNormH_ = 0;
+    } else {
+        remoteCursorShape_ = shape;
+        remoteCursorNormW_ = normW;
+        remoteCursorNormH_ = normH;
+    }
+    updateLocalCursorShape();
+    update();
+}
+
+void ScreenRenderer::resetRemoteCursor()
+{
+    if (remoteCursorVisible_ || remoteCursorNx_ != 0 || remoteCursorNy_ != 0
+        || !remoteCursorShape_.isNull() || remoteCursorNormW_ != 0 || remoteCursorNormH_ != 0) {
+        remoteCursorVisible_ = false;
+        remoteCursorNx_      = 0;
+        remoteCursorNy_      = 0;
+        remoteCursorShape_   = QImage();
+        remoteCursorNormW_   = 0;
+        remoteCursorNormH_   = 0;
+        updateLocalCursorShape();
+        update();
+    }
+}
+
+QRect ScreenRenderer::remoteCursorRect(const QRect &target, quint16 nx, quint16 ny,
+                                       quint16 normW, quint16 normH)
+{
+    if (!target.isValid() || target.width() <= 0 || target.height() <= 0
+        || normW == 0 || normH == 0)
+        return QRect();
+
+    const int left = target.left() + int(qRound(qreal(nx) * target.width() / 65535.0));
+    const int top  = target.top() + int(qRound(qreal(ny) * target.height() / 65535.0));
+    const int w    = qMax(1, int(qRound(qreal(normW) * target.width() / 65535.0)));
+    const int h    = qMax(1, int(qRound(qreal(normH) * target.height() / 65535.0)));
+    return QRect(left, top, w, h);
 }
 
 void ScreenRenderer::setStaleText(const QString &text)
@@ -302,9 +376,10 @@ void ScreenRenderer::paintEvent(QPaintEvent *)
                 painter.drawText(target, Qt::AlignCenter, staleText_);
             } else if (inputEnabled_) {
                 // 明确提示「此刻你的键鼠正在操作远端」，避免误操作。
-                // ⚠️ 文案必须与实现一致：`viewer/KeyMap.cpp` 只覆盖**常用键** ——
-                // 媒体键 / F13–F24 / IME 组字等映射不出来（`qtKeyToVirtualKey` 返回 0），
-                // 那些键会被**本地丢弃**（不是发给被控端）。所以不能写「所有按键」。
+                // ⚠️ 文案必须与实现一致：`viewer/KeyMap.cpp` 只覆盖**常用键**（含
+                // 媒体键 / F13–F24），但 IME 组字（中文输入法起字）不走它 ——
+                // 那类输入要经悬浮条上的「发送文字」走文本直送帧。
+                // 映射不出来的键会被**本地丢弃**（不是发给被控端）。所以不能写「所有按键」。
                 // 但确实没有「本地快捷键截获」：连 Escape 也照发（唯一的例外是
                 // 占满态下的 Esc，由 RemoteView 本地消费）。
                 // 想整体停在本机请用【设置…】里的键鼠总开关。
@@ -321,6 +396,16 @@ void ScreenRenderer::paintEvent(QPaintEvent *)
                 painter.setPen(QColor(240, 220, 150));
                 painter.drawText(target, Qt::AlignCenter,
                                  tr("点击画面，即可控制对方电脑"));
+            }
+
+            // 远端光标叠在画面与提示之上：位置 / 尺寸按同一归一化口径还原到 target。
+            if (remoteCursorDrawable()) {
+                const QRect cursorRect = remoteCursorRect(target, remoteCursorNx_, remoteCursorNy_,
+                                                          remoteCursorNormW_, remoteCursorNormH_);
+                if (cursorRect.isValid()) {
+                    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                    painter.drawImage(cursorRect, remoteCursorShape_);
+                }
             }
         }
     }

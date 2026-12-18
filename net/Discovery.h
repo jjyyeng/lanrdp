@@ -37,6 +37,12 @@ constexpr int kPeerExpiryMs = 10000;
 // 机器名在报文里的字节上限（UTF-8）。超出截断 —— 名字只是给人看的。
 constexpr int kMaxBeaconNameBytes = 64;
 
+// 防 DoS 上限：报文未鉴权，局域网里任意进程都能往列表里灌合法条目。
+// 只丢「超限的新条目」，不把多网卡多地址合并成一个（那不是攻击，是正常形态）。
+constexpr int kMaxPeers = 128;              // 列表最多这么多台机器
+constexpr int kMaxAddressesPerPeer = 8;     // 每台机器最多这么多条源地址
+constexpr int kMaxDatagramsPerRound = 64;   // 每轮 readyRead 最多处理这么多包
+
 // 一条发现报文的内容。
 struct Beacon
 {

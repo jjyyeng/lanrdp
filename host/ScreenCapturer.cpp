@@ -6,6 +6,7 @@
 #include <dxgi1_2.h>
 
 #include <cstring>
+#include <vector>
 
 namespace lanrdp {
 
@@ -168,7 +169,128 @@ void releaseEntries(QVector<OutputEntry> &entries, int keepIndex = -1)
     }
 }
 
+// 光标坐标 -> 归一化到被抓显示器（0..65535）。按「像素 / 尺寸」比例映射，
+// 与光标尺寸的归一化同一条公式（控制端据此可等比还原位置与大小）。
+// 指针可以探出屏幕边缘（左上角为负），这里钳到 [0, 65535]。
+quint16 normalizeCursorAxis(int pixel, int extent)
+{
+    if (extent <= 1)
+        return 0;
+    qint64 scaled = (static_cast<qint64>(pixel) * 65535 + extent / 2) / extent;
+    if (scaled < 0)
+        scaled = 0;
+    if (scaled > 65535)
+        scaled = 65535;
+    return static_cast<quint16>(scaled);
+}
+
+// 光标形状像素尺寸 -> 归一化显示尺寸（1..65535，不能折算成 0）。
+quint16 normalizeCursorExtent(int pixels, int extent)
+{
+    if (extent <= 0 || pixels <= 0)
+        return 0;
+    qint64 scaled = (static_cast<qint64>(pixels) * 65535 + extent / 2) / extent;
+    if (scaled < 1)
+        scaled = 1;
+    if (scaled > 65535)
+        scaled = 65535;
+    return static_cast<quint16>(scaled);
+}
+
 } // namespace
+
+QImage decodeDxgiPointerShape(quint32 type, quint32 width, quint32 height, quint32 pitch,
+                              const QByteArray &pixels)
+{
+    // DXGI_OUTDUPL_POINTER_SHAPE_TYPE 的值（枚举里跳过了 3）。
+    constexpr quint32 kShapeMonochrome = 1;
+    constexpr quint32 kShapeColor      = 2;
+    constexpr quint32 kShapeMaskedColor = 4;
+
+    if (width == 0 || height == 0 || width > kCursorMaxDimension || height > kCursorMaxDimension)
+        return QImage();
+    if (pitch == 0)
+        return QImage();
+
+    const auto *data = reinterpret_cast<const uchar *>(pixels.constData());
+    const qsizetype size = pixels.size();
+
+    // 单色光标：缓冲区是 AND 掩码 Height 行 + XOR 掩码 Height 行（各 Pitch 行距）。
+    // 长度必须真的够 2×Height 行 —— 不足就是截断，不能拿「半张形状」硬解。
+    const quint32 outHeight = height;
+    if (type == kShapeMonochrome) {
+        if (quint64(pitch) * 8 < width)
+            return QImage();
+        if (qsizetype(pitch) * qsizetype(height) * 2 > size)
+            return QImage();
+    } else if (type == kShapeColor || type == kShapeMaskedColor) {
+        if (pitch < width * 4)
+            return QImage();
+        // 用除法防 pitch*height 溢出；同时要求每行都在缓冲区内。
+        if (qsizetype(pitch) > size / qsizetype(height))
+            return QImage();
+    } else {
+        return QImage();
+    }
+
+    QImage image(static_cast<int>(width), static_cast<int>(outHeight),
+                 QImage::Format_ARGB32_Premultiplied);
+    if (image.isNull())
+        return QImage();
+
+    // 写预乘像素：ARGB 字（小端内存序 B,G,R,A 与 Format_ARGB32_Premultiplied 一致）。
+    const auto put = [&image](int x, int y, int r, int g, int b, int a) {
+        quint32 *line = reinterpret_cast<quint32 *>(image.scanLine(y));
+        line[x] = (quint32(a) << 24) | (quint32(r) << 16) | (quint32(g) << 8) | quint32(b);
+    };
+
+    if (type == kShapeMonochrome) {
+        for (quint32 y = 0; y < outHeight; ++y) {
+            const uchar *andRow = data + qsizetype(y) * pitch;
+            const uchar *xorRow = data + qsizetype(outHeight + y) * pitch;
+            for (quint32 x = 0; x < width; ++x) {
+                const bool andBit = ((andRow[x / 8] >> (7 - (x % 8))) & 1u) != 0;
+                const bool xorBit = ((xorRow[x / 8] >> (7 - (x % 8))) & 1u) != 0;
+                if (andBit && !xorBit)
+                    put(int(x), int(y), 0, 0, 0, 0);            // 透出桌面
+                else if (!andBit && !xorBit)
+                    put(int(x), int(y), 0, 0, 0, 255);          // 纯黑
+                else if (!andBit && xorBit)
+                    put(int(x), int(y), 255, 255, 255, 255);    // 纯白
+                else
+                    put(int(x), int(y), 0, 0, 0, 255);          // 反色：近似为不透明黑
+            }
+        }
+        return image;
+    }
+
+    for (quint32 y = 0; y < outHeight; ++y) {
+        for (quint32 x = 0; x < width; ++x) {
+            // 32bpp DIB：内存顺序 B,G,R,A。
+            const uchar *p = data + qsizetype(y) * pitch + qsizetype(x) * 4;
+            const int    a = p[3];
+            if (type == kShapeColor) {
+                // 直通 alpha（非预乘）：按 alpha 预乘成 QImage 期望的格式。
+                if (a == 0)
+                    put(int(x), int(y), 0, 0, 0, 0);
+                else
+                    put(int(x), int(y), p[2] * a / 255, p[1] * a / 255, p[0] * a / 255, a);
+            } else {
+                // MASKED_COLOR：alpha 位是掩码（只允许 0 / 0xFF）。
+                //   0    = RGB 覆盖屏幕（不透明）
+                //   0xFF = 与屏幕像素异或；RGB 全 0 时异或等于不改 -> 透明，
+                //          RGB 非 0 是反色（近似为不透明黑）。
+                if (a < 0x80)
+                    put(int(x), int(y), p[2], p[1], p[0], 255);
+                else if (p[0] == 0 && p[1] == 0 && p[2] == 0)
+                    put(int(x), int(y), 0, 0, 0, 0);
+                else
+                    put(int(x), int(y), 0, 0, 0, 255);
+            }
+        }
+    }
+    return image;
+}
 
 QVector<MonitorInfo> ScreenCapturer::enumerateOutputs()
 {
@@ -384,6 +506,15 @@ void ScreenCapturer::shutdown()
     height_ = 0;
     outputIndex_ = -1;
     monitorRect_ = QRect();
+
+    // 光标状态跟着复制会话一起作废：重建后要重新等鼠标更新与形状。
+    cursorValid_    = false;
+    cursorVisible_  = false;
+    cursorNx_       = 0;
+    cursorNy_       = 0;
+    cursorShapeSet_ = false;
+    cursorShapeRev_ = 0;
+    cursorShape_    = CursorShape();
 }
 
 // 拿到一帧的 BGRA 纹理（已通过格式校验）。成功时调用方必须：
@@ -422,6 +553,63 @@ CaptureStatus ScreenCapturer::acquireTexture(int timeoutMs, QString *error,
     if (FAILED(hr)) {
         setError(error, QStringLiteral("AcquireNextFrame 失败"), hr);
         return CaptureStatus::Failed;
+    }
+
+    // ---- 远端光标（指针旁路）----
+    // 桌面复制位图**不含**鼠标指针；指针的位置 / 形状只能从帧信息与
+    // GetFramePointerShape 单独取，而且必须在 ReleaseFrame 之前取。
+    // · LastMouseUpdateTime != 0 才带指针更新 —— 其余帧 PointerPosition 全 0，
+    //   无脑采信会让光标在静止时跳到左上角，所以状态持久化在本对象里。
+    // · PointerShapeBufferSize > 0 才代表形状变了；但刚建立复制会话时形状可能
+    //   晚几帧才给出来 —— 没拿到形状前每帧主动探一次（失败不致命，下一帧再试）。
+    if (info.LastMouseUpdateTime.QuadPart != 0) {
+        cursorValid_   = true;
+        cursorVisible_ = info.PointerPosition.Visible != FALSE;
+        const POINT pt = info.PointerPosition.Position;
+        cursorNx_      = normalizeCursorAxis(pt.x, width_);
+        cursorNy_      = normalizeCursorAxis(pt.y, height_);
+    }
+    if (info.PointerShapeBufferSize > 0 || !cursorShapeSet_) {
+        UINT bufferSize = info.PointerShapeBufferSize > 0 ? info.PointerShapeBufferSize : 64u * 1024u;
+        std::vector<uchar> buffer(bufferSize);
+        DXGI_OUTDUPL_POINTER_SHAPE_INFO shapeInfo{};
+        UINT    shapeBytes = 0;
+        HRESULT shapeHr    = duplication_->GetFramePointerShape(bufferSize, buffer.data(),
+                                                                &shapeBytes, &shapeInfo);
+        if (shapeHr == DXGI_ERROR_MORE_DATA && shapeBytes > bufferSize) {
+            buffer.resize(shapeBytes);
+            bufferSize = shapeBytes;
+            shapeHr    = duplication_->GetFramePointerShape(bufferSize, buffer.data(),
+                                                            &shapeBytes, &shapeInfo);
+        }
+        if (SUCCEEDED(shapeHr) && shapeBytes > 0 && shapeBytes <= bufferSize) {
+            const QImage decoded = decodeDxgiPointerShape(
+                shapeInfo.Type, shapeInfo.Width, shapeInfo.Height, shapeInfo.Pitch,
+                QByteArray(reinterpret_cast<const char *>(buffer.data()), qsizetype(shapeBytes)));
+            if (!decoded.isNull()) {
+                CursorShape shape;
+                shape.width  = static_cast<quint16>(decoded.width());
+                shape.height = static_cast<quint16>(decoded.height());
+                shape.normW  = normalizeCursorExtent(decoded.width(), width_);
+                shape.normH  = normalizeCursorExtent(decoded.height(), height_);
+                const int rowBytes = decoded.width() * 4;
+                shape.pixels.resize(qsizetype(rowBytes) * decoded.height());
+                for (int y = 0; y < decoded.height(); ++y)
+                    std::memcpy(shape.pixels.data() + qsizetype(y) * rowBytes,
+                                decoded.scanLine(y), static_cast<size_t>(rowBytes));
+
+                const bool changed = !cursorShapeSet_ || shape.width != cursorShape_.width
+                                     || shape.height != cursorShape_.height
+                                     || shape.normW != cursorShape_.normW
+                                     || shape.normH != cursorShape_.normH
+                                     || shape.pixels != cursorShape_.pixels;
+                if (changed) {
+                    cursorShape_    = shape;
+                    cursorShapeSet_ = true;
+                    ++cursorShapeRev_;
+                }
+            }
+        }
     }
 
     ID3D11Texture2D *texture = nullptr;
@@ -636,6 +824,19 @@ QString ScreenCapturer::nv12PathInfo() const
     if (nv12_)
         return nv12_->statusText();
     return pathNote_;
+}
+
+CursorSnapshot ScreenCapturer::cursorSnapshot() const
+{
+    CursorSnapshot snap;
+    snap.valid    = cursorValid_;
+    snap.visible  = cursorVisible_;
+    snap.nx       = cursorNx_;
+    snap.ny       = cursorNy_;
+    snap.shapeRev = cursorShapeSet_ ? cursorShapeRev_ : 0;
+    if (cursorShapeSet_)
+        snap.shape = cursorShape_;
+    return snap;
 }
 
 } // namespace lanrdp

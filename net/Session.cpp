@@ -60,6 +60,12 @@ void Session::sendFrame(const Frame &frame)
     socket_->write(wire);
 }
 
+void Session::setMaxIncomingPayload(std::uint32_t bytes)
+{
+    maxIncomingPayload_ =
+        (bytes == 0 || bytes > kMaxPayloadLen) ? kMaxPayloadLen : bytes;
+}
+
 void Session::sendFrame(std::uint8_t type, const QByteArray &payload)
 {
     Frame f;
@@ -91,7 +97,9 @@ void Session::onReadyRead()
 
     // 兜底：即使 Frame::tryParse 因为将来加入新的长度语义而
     // 放宽了校验，这里也独立设一道门槛 —— 接收缓冲不得无界增长。
-    if (rxbuf_.size() - readOffset_ > qsizetype(kMaxPayloadLen) + qsizetype(kHeaderSize)) {
+    // 门槛用当前生效的入站上限（握手期更低），而不是写死的总上限。
+    if (rxbuf_.size() - readOffset_
+        > qsizetype(maxIncomingPayload_) + qsizetype(kHeaderSize)) {
         rxbuf_.clear();
         readOffset_ = 0;
         socket_->disconnectFromHost();
@@ -123,7 +131,8 @@ void Session::parseBufferedFrames()
 
         Frame f;
         qsizetype consumed = 0;
-        const ParseStatus st = Frame::tryParse(rxbuf_, &f, &consumed, readOffset_);
+        const ParseStatus st =
+            Frame::tryParse(rxbuf_, &f, &consumed, readOffset_, maxIncomingPayload_);
 
         if (st == ParseStatus::Ok) {
             readOffset_ += consumed;

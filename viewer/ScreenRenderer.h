@@ -61,6 +61,18 @@ public:
     void setInputHintEnabled(bool enabled);
     bool inputHintEnabled() const { return inputHintEnabled_; }
 
+    // ---- 远端光标叠层（协议 v8）----
+    // 被控端桌面抓屏位图不含鼠标指针，指针位置与形状由独立帧送来，这里叠在画面上。
+    // 位置 = 光标**形状左上角**归一化到被抓显示器的比例坐标（0..65535，像素/尺寸）；
+    // 形状像素为 ARGB32 预乘图，normW/normH 是同一口径下的显示尺寸（不随解码缩放变化）。
+    void setRemoteCursorPos(bool visible, quint16 nx, quint16 ny);
+    void setRemoteCursorShape(const QImage &shape, quint16 normW, quint16 normH);
+    void resetRemoteCursor();
+    bool remoteCursorVisible() const { return remoteCursorVisible_; }
+    // 纯函数：把远端光标的归一化位置 / 尺寸还原成 target 内的像素矩形（左上角 = 位置）。
+    static QRect remoteCursorRect(const QRect &target, quint16 nx, quint16 ny,
+                                  quint16 normW, quint16 normH);
+
     // 把当前**所有**按下的键 / 鼠标键各补一次抬起，然后清空集合。
     // 幂等（集合为空时是 no-op）。三个调用时机：关开关 / 关格 / 令牌丢失。
     // ⚠️ 刻意**不**在失焦时调用 —— Qt 里点悬浮条就会让本控件失焦，
@@ -136,6 +148,11 @@ private:
     // 本控件坐标 -> 归一化坐标；拿不到（无画面 / 尺寸非法）时不做任何事。
     bool emitMove(const QPoint &widgetPos);
 
+    // 远端光标此刻是否真的会画出来（可见 + 有合法形状 + 不是断线灰显）。
+    bool remoteCursorDrawable() const;
+    // 输入启用时本地指针：远端光标可画就藏掉本机箭头（避免双指针），否则显示十字。
+    void updateLocalCursorShape();
+
     QImage  frame_;
     bool    smooth_          = true;
     bool    inputEnabled_    = false;
@@ -155,6 +172,14 @@ private:
     // 从没移过鼠标时为 (32768, 32768) = 正中，而不是 (0,0)（左上角）。
     quint16 lastNx_ = 32768;
     quint16 lastNy_ = 32768;
+
+    // 远端光标状态（被控端推来的位置 + 形状）。
+    bool    remoteCursorVisible_ = false;
+    quint16 remoteCursorNx_      = 0;
+    quint16 remoteCursorNy_      = 0;
+    QImage  remoteCursorShape_;
+    quint16 remoteCursorNormW_   = 0;
+    quint16 remoteCursorNormH_   = 0;
 
     // 最后一帧的灰显
     bool    stale_        = false;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QString>
 
 #include <cstdint>
 #include <optional>
@@ -66,6 +67,21 @@ QByteArray encodeInputEvent(const InputEvent &event);
 // 载荷非法 / 长度不符 / kind 未知时返回 nullopt。
 // ⚠️ 长度校验是「不多不少」：布局一变，这里的常量必须同步改。
 std::optional<InputEvent> decodeInputEvent(const QByteArray &payload);
+
+// ---- 文本直送（INPUT_TEXT，协议 v7）----
+//
+// 载荷布局（小端）：[count u16][count 个 UTF-16 码元，每码元 2 字节]
+//
+// 为什么单开一帧而不是复用 INPUT_EVENT：VK + 扫描码只能表达「按了哪个物理键」，
+// 对方输入法能不能起字取决于对方当前输入法与焦点；直接把字符按 UTF-16 码元送过去、
+// 用 KEYEVENTF_UNICODE 注入，才跟输入法无关（中文 / 符号 / 任意 Unicode 都能进）。
+//
+// count 上限 4096：足够一次贴一大段文字，又不至于让一个帧拖垮输入队列。
+// 超出上限 / 空串时 `encodeInputText` 返回空 QByteArray（调用方据此判失败）。
+constexpr std::uint16_t kMaxInputTextUnits = 4096;
+
+QByteArray              encodeInputText(const QString &text);
+std::optional<QString>  decodeInputText(const QByteArray &payload);
 
 // 是否为「释放类」事件：KeyUp，或鼠标按键且 pressed == false。
 // 释放类事件在控制端**永不受门控**（跳过键鼠开关与令牌门控）——

@@ -166,6 +166,16 @@ private slots:
     void screenListIsSentAfterAuth();
     void screenSelectAlwaysAcknowledgedWithNewList();
     void invalidScreenSelectDoesNotChangeOutput();
+
+    // M-4：输入注入令牌桶 + 操作权拒绝日志按会话限频
+    void inputInjectionIsRateLimited();
+    void tokenRejectLogsAreThrottledPerSession();
+
+    // 文本直送（F-5）：与键鼠输入同级受操作权门控，非法载荷不许进注入层
+    void inputTextRequiresTokenAndRejectsBadPayload();
+
+    // 取消发送（F-8）：被控端 → 控制端方向取消后对端立刻清理，不等超时
+    void hostSendCancelStopsAndCleansReceiver();
 };
 
 void TestHostController::startsAndStopsListening()
@@ -1128,6 +1138,244 @@ void TestHostController::privacyCurtainKeepsNewClientFromStartingAudio()
     QTest::qWait(800);
     QVERIFY2(!hc.audioCaptureRunning(),
              "遮挡期间新连进来的控制端把声音采集又拉起来了：黑着屏反而开始送声音");
+}
+
+// M-4：注入必须有限速（令牌桶），但「抬起」永远放行 —— 拦住抬起会把对端正按着的键卡死。
+void TestHostController::inputInjectionIsRateLimited()
+{
+    lanrdp::HostController hc;
+    hc.setInputRateLimit(1, 3);   // 每秒补 1 枚、最多突发 3 枚
+    QVERIFY(hc.start(0, QStringLiteral("s3cret")));
+
+    auto *socket = new QTcpSocket();
+    socket->connectToHost(QHostAddress::LocalHost, hc.port());
+    QVERIFY(socket->waitForConnected(3000));
+
+    lanrdp::Session client(socket);
+    lanrdp::AuthClient auth(&client, QStringLiteral("s3cret"));
+    auth.start();
+    QTRY_COMPARE(hc.clientCount(), 1);
+
+    lanrdp::Frame req;
+    req.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenReq);
+    client.sendFrame(req);
+    QTRY_VERIFY(hc.holderSession() != nullptr);
+
+    lanrdp::InputEvent move;
+    move.kind = lanrdp::InputKind::MouseMove;
+    move.nx   = 32768;
+    move.ny   = 32768;
+
+    lanrdp::Frame frame;
+    frame.type    = static_cast<std::uint8_t>(lanrdp::FrameType::InputEvent);
+    frame.payload = lanrdp::encodeInputEvent(move);
+    for (int i = 0; i < 30; ++i)
+        client.sendFrame(frame);
+
+    // 30 发里前 3 发用掉桶里的 3 枚，其余 27 发丢弃；1 次/秒的补充在 350 ms 内补不上。
+    QTRY_COMPARE_WITH_TIMEOUT(hc.inputThrottledCount(), quint64(27), 2000);
+    QTest::qWait(150);
+    if (hc.injectedCount() == 0)
+        QSKIP("注入被系统拒绝（锁屏 / 前台窗口权限更高），测不到限流后的注入计数");
+    QCOMPARE(hc.injectedCount(), quint64(3));
+
+    // 桶已空，但「抬起」必须照样注入（不能被限流拦掉）
+    lanrdp::InputEvent up;
+    up.kind = lanrdp::InputKind::KeyUp;
+    up.vk   = 0x87;   // VK_F24：没有程序绑定它
+    lanrdp::Frame upFrame;
+    upFrame.type    = static_cast<std::uint8_t>(lanrdp::FrameType::InputEvent);
+    upFrame.payload = lanrdp::encodeInputEvent(up);
+    client.sendFrame(upFrame);
+
+    QTRY_COMPARE_WITH_TIMEOUT(hc.injectedCount(), quint64(4), 2000);
+    QCOMPARE(hc.inputThrottledCount(), quint64(27));
+}
+
+// M-4：「操作权请求被拒」的日志按会话限频。未持令牌者按住按键时，同一条会话
+// 在窗口内只记一行，下一行补上期间漏记的次数；另一条会话的第一次被拒立刻记。
+void TestHostController::tokenRejectLogsAreThrottledPerSession()
+{
+    lanrdp::HostController hc;
+    hc.setTokenRejectLogIntervalMs(400);
+    QVERIFY(hc.start(0, QStringLiteral("s3cret")));
+    QSignalSpy logs(&hc, &lanrdp::HostController::logLine);
+
+    // A 先拿到操作权（后面 B / C 的申请都会被拒）
+    auto *sockA = new QTcpSocket();
+    sockA->connectToHost(QHostAddress::LocalHost, hc.port());
+    QVERIFY(sockA->waitForConnected(3000));
+    lanrdp::Session clientA(sockA);
+    lanrdp::AuthClient authA(&clientA, QStringLiteral("s3cret"));
+    authA.start();
+    QTRY_COMPARE(hc.clientCount(), 1);
+
+    lanrdp::Frame req;
+    req.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenReq);
+    clientA.sendFrame(req);
+    QTRY_VERIFY(hc.holderSession() != nullptr);
+
+    auto rejectLines = [&logs]() {
+        QStringList out;
+        for (const QList<QVariant> &args : logs) {
+            const QString line = args.at(0).toString();
+            if (line.contains(QStringLiteral("操作权请求被拒")))
+                out << line;
+        }
+        return out;
+    };
+
+    // B 连发 20 次申请：窗口内只应落 1 行日志
+    auto *sockB = new QTcpSocket();
+    sockB->connectToHost(QHostAddress::LocalHost, hc.port());
+    QVERIFY(sockB->waitForConnected(3000));
+    lanrdp::Session clientB(sockB);
+    lanrdp::AuthClient authB(&clientB, QStringLiteral("s3cret"));
+    authB.start();
+    QTRY_COMPARE(hc.clientCount(), 2);
+
+    for (int i = 0; i < 20; ++i)
+        clientB.sendFrame(req);
+    QTRY_COMPARE_WITH_TIMEOUT(rejectLines().size(), 1, 2000);
+
+    // C 是另一条会话：它自己的第一次被拒必须立刻记（限频是按会话，不是全局）
+    auto *sockC = new QTcpSocket();
+    sockC->connectToHost(QHostAddress::LocalHost, hc.port());
+    QVERIFY(sockC->waitForConnected(3000));
+    lanrdp::Session clientC(sockC);
+    lanrdp::AuthClient authC(&clientC, QStringLiteral("s3cret"));
+    authC.start();
+    QTRY_COMPARE(hc.clientCount(), 3);
+
+    clientC.sendFrame(req);
+    QTRY_COMPARE_WITH_TIMEOUT(rejectLines().size(), 2, 2000);
+
+    // B 过了窗口再申请：新的一行要带上期间漏记的次数（20 次里 1 次已记，另 19 次被吞）
+    QTest::qWait(450);
+    clientB.sendFrame(req);
+    QTRY_COMPARE_WITH_TIMEOUT(rejectLines().size(), 3, 2000);
+    QVERIFY2(rejectLines().last().contains(QStringLiteral("另有 19 次未记")),
+             qPrintable(rejectLines().last()));
+}
+
+// 文本直送走的是与键鼠输入同一条门（操作权），但载荷必须先过 UTF-16 契约：
+// 没操作权 / 帧载荷非法时都到不了注入层，注入计数一次都不该涨。
+void TestHostController::inputTextRequiresTokenAndRejectsBadPayload()
+{
+    lanrdp::HostController hc;
+    QVERIFY(hc.start(0, QStringLiteral("s3cret")));
+
+    // A 先拿操作权
+    auto *sockA = new QTcpSocket();
+    sockA->connectToHost(QHostAddress::LocalHost, hc.port());
+    QVERIFY(sockA->waitForConnected(3000));
+    lanrdp::Session clientA(sockA);
+    lanrdp::AuthClient authA(&clientA, QStringLiteral("s3cret"));
+    authA.start();
+    QTRY_COMPARE(hc.clientCount(), 1);
+
+    lanrdp::Frame req;
+    req.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenReq);
+    clientA.sendFrame(req);
+    QTRY_VERIFY(hc.holderSession() != nullptr);
+
+    // B 没拿到操作权
+    auto *sockB = new QTcpSocket();
+    sockB->connectToHost(QHostAddress::LocalHost, hc.port());
+    QVERIFY(sockB->waitForConnected(3000));
+    lanrdp::Session clientB(sockB);
+    lanrdp::AuthClient authB(&clientB, QStringLiteral("s3cret"));
+    authB.start();
+    QTRY_COMPARE(hc.clientCount(), 2);
+
+    lanrdp::Frame textFrame;
+    textFrame.type    = static_cast<std::uint8_t>(lanrdp::FrameType::InputText);
+    textFrame.payload = lanrdp::encodeInputText(QStringLiteral("不应被注入的文字"));
+    QVERIFY(!textFrame.payload.isEmpty());
+    clientB.sendFrame(textFrame);
+
+    // A 持操作权，但载荷非法（count 声明 65535 却没有对应的码元）
+    lanrdp::Frame badFrame;
+    badFrame.type    = static_cast<std::uint8_t>(lanrdp::FrameType::InputText);
+    badFrame.payload = QByteArray("\xFF\xFF", 2);
+    clientA.sendFrame(badFrame);
+
+    // 空载荷同样不是合法帧
+    lanrdp::Frame emptyFrame;
+    emptyFrame.type = static_cast<std::uint8_t>(lanrdp::FrameType::InputText);
+    clientA.sendFrame(emptyFrame);
+
+    QTest::qWait(300);
+    QCOMPARE(hc.injectedCount(), quint64(0));
+    QCOMPARE(hc.injectFailedCount(), quint64(0));
+}
+
+// F-8：被控端 → 控制端方向取消发送。限速让文件慢慢发，取消后：
+// ① 发送侧 fileSendFinished(false, "已取消发送")；② 对端靠 FILE_CANCEL 立刻清理半截文件，
+// 不用干等 30 s 无块超时。
+void TestHostController::hostSendCancelStopsAndCleansReceiver()
+{
+    QTemporaryDir sendDir;
+    QTemporaryDir recvDir;
+    QVERIFY(sendDir.isValid() && recvDir.isValid());
+
+    const QString src = QDir(sendDir.path()).absoluteFilePath(QStringLiteral("slow.bin"));
+    {
+        QFile file(src);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(QByteArray(2 * 1024 * 1024, 'x'));
+        file.close();
+    }
+
+    lanrdp::HostController hc;
+    hc.setSendRateLimitBytesPerSecond(128 * 1024);
+    QCOMPARE(hc.sendRateLimitBytesPerSecond(), quint64(128 * 1024));
+    QVERIFY(hc.start(0, QStringLiteral("s3cret")));
+
+    auto *socket = new QTcpSocket();
+    socket->connectToHost(QHostAddress::LocalHost, hc.port());
+    QVERIFY(socket->waitForConnected(3000));
+
+    lanrdp::Session client(socket);
+    lanrdp::AuthClient auth(&client, QStringLiteral("s3cret"));
+    auth.start();
+    QTRY_COMPARE(hc.clientCount(), 1);
+
+    lanrdp::FileReceiver receiver(recvDir.path());
+    QStringList          recvMessages;
+    QObject::connect(&receiver, &lanrdp::FileReceiver::finished, &receiver,
+                     [&recvMessages](bool, const QString &, const QString &message) {
+                         recvMessages.append(message);
+                     });
+    QObject::connect(&client, &lanrdp::Session::frameReceived, &receiver,
+                     [&receiver, &client](const lanrdp::Frame &frame) {
+                         receiver.onFrame(&client, frame);
+                     });
+
+    lanrdp::Frame req;
+    req.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenReq);
+    client.sendFrame(req);
+    QTRY_VERIFY(hc.hasInputHolder());
+
+    QSignalSpy started(&hc, &lanrdp::HostController::fileSendStarted);
+    QSignalSpy finished(&hc, &lanrdp::HostController::fileSendFinished);
+
+    QVERIFY(hc.sendFilesToHolder({src}));
+    QTRY_COMPARE_WITH_TIMEOUT(started.count(), 1, 5000);
+
+    // 等对端确实开始落盘（出现半截文件）再取消
+    QTRY_VERIFY_WITH_TIMEOUT(!QDir(recvDir.path()).entryList(QDir::Files).isEmpty(), 5000);
+
+    hc.cancelSendToHolder();
+    QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 5000);
+    QVERIFY2(!finished.at(0).at(0).toBool(), "取消不能报成功");
+    QCOMPARE(finished.at(0).at(2).toString(), QStringLiteral("已取消发送"));
+
+    // 对端立刻收场并删半截文件（不是干等 30 s 超时）
+    QTRY_VERIFY_WITH_TIMEOUT(!recvMessages.isEmpty(), 5000);
+    QVERIFY2(recvMessages.last().contains(QStringLiteral("对方取消了发送")),
+             qPrintable(recvMessages.last()));
+    QTRY_COMPARE_WITH_TIMEOUT(QDir(recvDir.path()).entryList(QDir::Files).size(), 0, 5000);
 }
 
 QTEST_GUILESS_MAIN(TestHostController)

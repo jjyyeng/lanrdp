@@ -85,6 +85,12 @@ quint64 FileReceiver::totalBytes(Source from) const
     return t ? t->totalSize : 0;
 }
 
+quint64 FileReceiver::sessionReceivedBytes(Source from) const
+{
+    const auto it = sessionReceived_.find(from);
+    return it != sessionReceived_.end() ? it->second : 0;
+}
+
 bool FileReceiver::onFrame(Source from, const Frame &frame)
 {
     switch (static_cast<FrameType>(frame.type)) {
@@ -96,6 +102,9 @@ bool FileReceiver::onFrame(Source from, const Frame &frame)
         return true;
     case FrameType::FileEnd:
         handleEnd(from, frame.payload);
+        return true;
+    case FrameType::FileCancel:
+        handleCancel(from, frame.payload);
         return true;
     default:
         return false;
@@ -133,15 +142,15 @@ void FileReceiver::handleHeader(Source from, const QByteArray &payload)
     if (!from)
         return;
 
-    auto &slot = transfers_[from];
-    if (!slot)
-        slot = std::make_unique<Transfer>();
-    Transfer &t = *slot;
-
     // 这个来源**自己**上一笔还没收完就又来个 HEADER：把旧的按失败收掉。
     // ⚠️ 只收掉自己那一份 —— 别的控制端正传着的文件不受影响。
-    if (t.state == State::Receiving)
-        conclude(from, false, QStringLiteral("被新的传输打断"));
+    // ⚠️ conclude() 会 erase 掉旧条目：在它之前拿到的槽位 / Transfer 引用当场失效，
+    //    所以这里只查状态、不起引用；新条目留到真正开始写字段前再取（见下）。
+    {
+        const auto it = transfers_.find(from);
+        if (it != transfers_.end() && it->second && it->second->state == State::Receiving)
+            conclude(from, false, QStringLiteral("被新的传输打断"));
+    }
 
     const auto header = decodeFileHeader(payload);
     if (!header) {
@@ -157,6 +166,21 @@ void FileReceiver::handleHeader(Source from, const QByteArray &payload)
                           .arg(header->totalSize)
                           .arg(maxFileSize_));
         return;
+    }
+
+    // 单连接累计上限：同样在建文件之前判。用减法比较避免 used + totalSize 溢出。
+    if (maxSessionBytes_ > 0) {
+        const quint64 used = sessionReceivedBytes(from);
+        const bool over = used > maxSessionBytes_
+                          || header->totalSize > maxSessionBytes_ - used;
+        if (over) {
+            emit finished(false, QString(),
+                          QStringLiteral("超过本次连接的接收总量上限（已收 %1 字节，本文件 %2 字节，上限 %3 字节）")
+                              .arg(used)
+                              .arg(header->totalSize)
+                              .arg(maxSessionBytes_));
+            return;
+        }
     }
 
     QDir dir(downloadDir_);
@@ -205,6 +229,13 @@ void FileReceiver::handleHeader(Source from, const QByteArray &payload)
                       QStringLiteral("无法写入接收目录：%1").arg(file->errorString()));
         return;
     }
+
+    // 到这里才取槽位：上面的校验路径可能 emit finished，而 conclude() 会 erase 条目。
+    // 重新从容器里取，绝不沿用进入函数时可能已失效的引用。
+    auto &slot = transfers_[from];
+    if (!slot)
+        slot = std::make_unique<Transfer>();
+    Transfer &t = *slot;
 
     t.transferId = header->transferId;
     t.name       = unique;
@@ -306,12 +337,36 @@ void FileReceiver::handleEnd(Source from, const QByteArray &payload)
     conclude(from, true, QStringLiteral("sha256 校验通过"));
 }
 
+// FILE_CANCEL：发送端主动取消（用户点了取消，或是对端换会话 / 收回操作权导致的中止）。
+// 立刻按失败收场 —— 关句柄、删半截文件、停下超时定时器，不必干等无块超时。
+void FileReceiver::handleCancel(Source from, const QByteArray &payload)
+{
+    if (!from)
+        return;
+
+    auto it = transfers_.find(from);
+    if (it == transfers_.end() || !it->second)
+        return;
+
+    Transfer &t = *it->second;
+    if (t.state != State::Receiving)
+        return;
+
+    const auto id = decodeFileCancel(payload);
+    if (!id || *id != t.transferId)
+        return;   // 载荷非法 / 不是这一笔（迟到的旧取消），忽略
+
+    conclude(from, false, QStringLiteral("对方取消了发送"));
+}
+
 void FileReceiver::abort(Source from)
 {
     if (from) {
         auto it = transfers_.find(from);
         if (it != transfers_.end() && it->second && it->second->state == State::Receiving)
             conclude(from, false, QStringLiteral("传输中断，已丢弃未完成的文件"));
+        // 连接没了 ⇒ 它的累计额度也归零（下次重连是一条新会话，重新计数）。
+        sessionReceived_.erase(from);
         if (lastActive_ == from)
             lastActive_ = nullptr;
         return;
@@ -325,6 +380,7 @@ void FileReceiver::abort(Source from)
     }
     for (Source s : keys)
         conclude(s, false, QStringLiteral("传输中断，已丢弃未完成的文件"));
+    sessionReceived_.clear();
 }
 
 void FileReceiver::conclude(Source from, bool ok, const QString &message)
@@ -335,6 +391,9 @@ void FileReceiver::conclude(Source from, bool ok, const QString &message)
 
     Transfer &t = *it->second;
     const QString path = t.targetPath;
+    // 只有**成功收完**的文件才计入单连接累计额度；失败 / 中断的残file会被删，
+    // 不占磁盘也就没必要占额度（也避免失败重试把正常额度耗光）。
+    const quint64 finalizedSize = t.totalSize;
 
     // 超时定时器必须先停：它一旦在 conclude 之后再响，就会去 conclude 一笔
     // 已经结束（甚至已被新一笔复用）的传输。
@@ -364,6 +423,9 @@ void FileReceiver::conclude(Source from, bool ok, const QString &message)
     // 继承上一次的文件句柄 / 校验状态。必须在 emit **之前** erase：接收方在
     // finished 槽里可能立刻开下一笔传输（插入会让迭代器失效）。
     transfers_.erase(it);
+
+    if (ok)
+        sessionReceived_[from] += finalizedSize;
 
     emit finished(ok, path, message);
 }

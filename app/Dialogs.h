@@ -6,11 +6,14 @@
 #include <QString>
 #include <QStringList>
 
+#include <functional>
+
 class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
+class QPlainTextEdit;
 class QPushButton;
 class QSpinBox;
 
@@ -144,9 +147,34 @@ private:
     Discovery   *discovery_  = nullptr;   // 不拥有
 };
 
+// 【发送文字】：把一段文字直接发到对方（文本直送，不经过对方输入法）。
+//
+// 发送动作通过构造时注入的回调完成（返回空串 = 成功，否则是失败原因）：
+// 失败时**不关窗口**并把原因显示在输入框下方 —— 用户刚打的字不能因为
+// 「还没拿到操作权」这类可重试的失败就丢掉。
+class TextSendDialog : public QDialog
+{
+    Q_OBJECT
+
+public:
+    using Sender = std::function<QString(const QString &)>;
+
+    explicit TextSendDialog(Sender sender, QWidget *parent = nullptr);
+
+    QString text() const;
+
+    // 内容为空 / 超长 / 发送失败时都不关窗口（与其它对话框的 accept() 覆写一致）。
+    void accept() override;
+
+private:
+    QPlainTextEdit *edit_  = nullptr;
+    QLabel         *error_ = nullptr;
+    Sender          sender_;
+};
+
 // 【设置…】：连接、窗口与控制选项的唯一编辑处。
 //
-// 其中五项会被记住（落盘在 `app/` 下）；「键鼠控制」每次启动都要重新开启 ——
+// 其中六项会被记住（落盘在 `app/` 下）；「键鼠控制」每次启动都要重新开启 ——
 // 那是把本机操作发到别人机器上的能力，不该默认继承上一次的同意。
 class SettingsDialog : public QDialog
 {
@@ -155,6 +183,7 @@ class SettingsDialog : public QDialog
 public:
     struct Config {
         bool autoReconnect  = true;   // 断线自动重连
+        bool clipboardSync  = true;   // 同步剪贴板（文本 + 文件清单，双向）
         bool receiveAudio   = true;   // 接收对方声音
         bool trayResident   = false;  // 最小化到托盘
         bool singleInstance = false;  // 同时只开一个窗口
@@ -162,6 +191,8 @@ public:
         // 「启动即监听」只是省一次点击，却会在双开 A/B 互连时多一步去关。
         bool autoStart      = false;
         bool inputEnabled   = false;  // 键鼠控制（仅本次运行）
+        // 文件发送限速（字节/秒，0 = 不限）。预设下拉里选，跨会话保存。
+        quint64 sendRateLimit = 0;
     };
 
     explicit SettingsDialog(const Config &initial, QWidget *parent = nullptr);
@@ -170,11 +201,13 @@ public:
 
 private:
     QCheckBox *autoReconnect_  = nullptr;
+    QCheckBox *clipboard_      = nullptr;
     QCheckBox *audio_          = nullptr;
     QCheckBox *tray_           = nullptr;
     QCheckBox *singleInstance_ = nullptr;
     QCheckBox *autoStart_      = nullptr;
     QCheckBox *input_          = nullptr;
+    QComboBox *rateLimit_      = nullptr;
 };
 
 } // namespace lanrdp

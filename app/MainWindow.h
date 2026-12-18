@@ -24,6 +24,7 @@ class QAction;
 class QLabel;
 class QMenu;
 class QProgressBar;
+class QPushButton;
 class QResizeEvent;  // resizeEvent 覆写用
 class QShowEvent;    // 首次显示时补一次显示预算下发
 class QThread;       // 宿主的工作线程
@@ -164,6 +165,10 @@ public:
     bool receiveAudioEnabled() const { return audioEnabled_; }
     void setReceiveAudioEnabled(bool on);
 
+    // 【设置…】里「同步剪贴板」的当前值与程序化开关（同上；默认开）。
+    bool clipboardSyncEnabled() const { return clipboardSyncOn_; }
+    void setClipboardSyncEnabled(bool on);
+
     // 托盘常驻 / 单实例 / 开机后自动等待连接的当前值（同类查询，界面与测试都用它判断）。
     bool trayResidentEnabled() const { return trayResident_; }
     bool singleInstanceEnabled() const { return singleInstance_; }
@@ -172,6 +177,9 @@ public:
     // 把一份【设置…】结果整体应用（当场生效 + 落盘）。对话框点【确定】走的就是它，
     // 自测与单测也用它 —— 免得测试去弹模态框。
     void applySettings(const lanrdp::SettingsDialog::Config &picked);
+
+    // 【设置…】里「发送限速」的当前值（字节/秒，0 = 不限）。
+    quint64 sendRateLimitBytesPerSecond() const { return sendRateLimit_; }
 
     // 日志端口（测试与程序内部读日志的唯一入口）。
     // 界面上的日志区已按需求删除，日志改为落盘 txt；端口是内存缓冲 + 文件的收口。
@@ -326,6 +334,14 @@ private:
     // 弹一个对话框打断用户；但日志里必须留痕，否则下次启动「怎么又变回去了」
     // 就成了悬案。
     void persistAppSwitch(const QString &key, bool on);
+    void persistAppNumber(const QString &key, qint64 value);
+    // 把「发送限速」推给每一格连接与被控端宿主（对在途发送立即生效）。
+    void applySendRateLimit();
+    // 取消正在发送的文件（两个方向：控制端发的那批 / 被控端发给持有者的那批）。
+    void cancelActiveFileSend();
+    // 按「现在有没有在发文件」刷状态栏【取消】按钮的显隐。
+    void updateSendCancelButton();
+    bool anyFileSendActive() const;
 
     // 把一格条上的控件接到本窗口（每格只接一次）。
     void wireView(lanrdp::RemoteView *view);
@@ -429,6 +445,10 @@ private:
     void sendFileFrom(lanrdp::RemoteView *view);
     // 【发送文件】右侧小三角里那项：不管剪贴板里有什么，直接弹选择框挑一个文件。
     void pickAndSendFile(lanrdp::RemoteView *view);
+    // 【发送文字】：弹文本直送对话框；发送动作走这一格的连接，失败原因回显在框里。
+    void openTextSendDialog(lanrdp::RemoteView *view);
+    // 【被控 → 打开接收目录】：在资源管理器中打开当前接收目录。
+    void openReceiveDirectory();
     // 被控端的主动出口（【被控 → 发送文件…】）：弹选择框挑文件，发给正在操作本机的人。
     // 被控端没有画面格、也没有悬浮条，这个菜单项是它唯一放得下手的入口。
     void pickFilesToSendToHolder();
@@ -477,6 +497,10 @@ private:
     // 随文件名不断跳动）；常态隐藏，传输时出现，结束复位。
     QProgressBar *sendProgress_ = nullptr;
     QProgressBar *recvProgress_ = nullptr;
+    // 发送进度条旁的【取消】：只在往外发文件时出现，点了取消这一批。
+    QPushButton  *sendCancelButton_ = nullptr;
+    // 被控端是否正在往外发文件（工作线程的状态，由 fileSendStarted/Finished 同步过来）。
+    bool          hostSendingFiles_ = false;
 
     // 空闲让出的兜底判定（5 s）与输入看门狗（200 ms 打点）都已随被控端逻辑
     // 一起搬进 HostController —— 它们服务的是「持有者令牌」与「注入通路」，
@@ -542,6 +566,11 @@ private:
     // 【设置…】里「接收对方声音」的当前值。跨会话记住（`app/receiveAudio`）——
     // 与自动重连 / 托盘 / 单实例同规矩。
     bool    audioEnabled_ = true;
+    // 【设置…】里「同步剪贴板」的当前值。跨会话记住（`app/clipboardSync`）；
+    // 关闭时两个方向都停（文本 + 文件清单），默认开。
+    bool    clipboardSyncOn_ = true;
+    // 【设置…】里「发送限速」的当前值（字节/秒，0 = 不限）。跨会话记住（`app/sendRateLimit`）。
+    quint64 sendRateLimit_ = 0;
     // 上一次体检的计数（只在**变化**时写日志，避免正常播放也刷屏）。
     quint64 audioStarvedSeen_  = 0;
     qsizetype audioDroppedSeen_ = 0;
@@ -593,6 +622,7 @@ private:
     QAction    *listenAction_    = nullptr;   // 开始监听… / 停止监听
     QAction    *takeInputAction_ = nullptr;   // 收回操作权 / 恢复操作
     QAction    *sendToHolderAction_ = nullptr;   // 被控端主动发文件（仅监听中可用）
+    QAction    *openReceiveDirAction_ = nullptr; // 打开接收目录
     QAction    *privacyAction_   = nullptr;   // 隐私遮挡 / 取消遮挡
 
     // ---- 隐私遮挡 / 全局热键（2026-11-18）----

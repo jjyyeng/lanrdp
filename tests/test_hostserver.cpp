@@ -47,6 +47,13 @@ private slots:
     // 入站来源过滤：0.0.0.0 会把 VPN / 热点上的对端一并受理
     void peerOutsideLanIsDropped();
     void defaultPolicyStillAcceptsLoopback();
+
+    // 鉴权前帧载荷上限：握手帧只有几十字节，不该让未认证连接灌 32 MiB 帧
+    void preAuthOversizedFrameIsRejected();
+    void largeFrameAfterAuthIsAccepted();
+
+    // 拒绝原因必须显式传递：满员时来一条错口令，仍要算「口令错」进退避
+    void wrongPasswordWhileFullStillCountsAsFailure();
 };
 
 namespace {
@@ -702,6 +709,81 @@ void TestHostServer::listenFailureReportsPortInUse()
 //
 // 三条不能破的约束：① 连 Session 都不建；② 不报成「认证被拒」；③ 不计进退避 ——
 // 否则端口扫描会把退避表污染成「一堆人在猜口令」。
+void TestHostServer::preAuthOversizedFrameIsRejected()
+{
+    lanrdp::HostServer host(QStringLiteral("pw"));
+    QVERIFY(host.listen(0));
+
+    auto *sock = new QTcpSocket();
+    sock->connectToHost(QHostAddress::LocalHost, host.port());
+    QVERIFY(sock->waitForConnected(3000));
+
+    // 外壳合法（魔数 / 版本都对）、载荷 100 KiB：超过鉴权前上限 64 KiB，
+    // 但远低于总上限 32 MiB —— 现实现会照收（AuthServer 直接忽略非响应帧），
+    // 连接一直挂着，8 条 pending × 32 MiB 就能把内存撑爆。
+    lanrdp::Frame big;
+    big.type    = static_cast<std::uint8_t>(lanrdp::FrameType::HandshakeReq);
+    big.payload = QByteArray(lanrdp::kMaxPreAuthPayloadLen + 36 * 1024, 'x');
+    QVERIFY(!big.serialize().isEmpty());
+    sock->write(big.serialize());
+    sock->flush();
+
+    QTRY_VERIFY_WITH_TIMEOUT(sock->state() != QAbstractSocket::ConnectedState, 3000);
+    QTRY_COMPARE(host.pendingAuthCount(), 0);
+    sock->deleteLater();
+}
+
+// 满员时来一条**错口令**：拒绝原因必须按「口令错」处理（记进失败退避）。
+//
+// 旧实现是在 rejected 出口拿「当前 sessions_.size() >= maxClients_」反推原因 ——
+// 池子恰好满着的时候，错口令会被误判成满员，退避账本一笔都不记：攻击者在机主
+// 满员期间可以无限猜口令而不受退避惩罚。
+void TestHostServer::wrongPasswordWhileFullStillCountsAsFailure()
+{
+    // 口令用 "pw"：connectClient() 固定用它连。
+    lanrdp::HostServer host(QStringLiteral("pw"));
+    host.setMaxClients(1);
+    QVERIFY(host.listen(0));
+
+    // 占满唯一名额（正确口令）
+    TestClient first = connectClient(host.port());
+    QVERIFY(first.sock);
+    QTRY_COMPARE(host.sessions().size(), 1);
+
+    // 满员时再来一条错口令 —— 应记成口令失败并进退避账本
+    QVERIFY(attemptWithWrongPassword(host, QStringLiteral("wrong-pw")));
+
+    QCOMPARE(host.backoff().failureCount(QStringLiteral("127.0.0.1"),
+                                         QDateTime::currentMSecsSinceEpoch()),
+             1);
+
+    delete first.auth;
+    delete first.session;
+}
+
+void TestHostServer::largeFrameAfterAuthIsAccepted()
+{
+    lanrdp::HostServer host(QStringLiteral("pw"));
+    QVERIFY(host.listen(0));
+
+    TestClient c = connectClient(host.port());
+    QVERIFY(c.sock);
+    QTRY_COMPARE(host.sessions().size(), 1);
+
+    // 鉴权通过后上限要放开：100 KiB 的合法帧不能被当成流损坏而断开
+    lanrdp::Frame big;
+    big.type    = static_cast<std::uint8_t>(lanrdp::FrameType::Heartbeat);
+    big.payload = QByteArray(lanrdp::kMaxPreAuthPayloadLen + 36 * 1024, 'y');
+    c.session->sendFrame(big);
+
+    QTest::qWait(300);
+    QCOMPARE(host.sessions().size(), 1);
+    QCOMPARE(c.sock->state(), QAbstractSocket::ConnectedState);
+
+    delete c.auth;
+    delete c.session;
+}
+
 void TestHostServer::peerOutsideLanIsDropped()
 {
     lanrdp::HostServer host(QStringLiteral("pw"));

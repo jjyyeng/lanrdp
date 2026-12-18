@@ -17,6 +17,9 @@ private slots:
     void mapsNavigationKeys();
     void marksNavigationKeysExtended();
     void mapsFunctionKeys();
+    void mapsF13ToF24();
+    void mapsMediaVolumeAndBrowserKeys();
+    void marksMediaAndBrowserKeysExtended();
     void mapsPunctuationKeys();
     void mapsKeypadKeysDistinctlyFromMainKeyboard();
     // 左右修饰键：必须靠 nativeScanCode 分（nativeVirtualKey 分不出来）
@@ -94,6 +97,57 @@ void TestKeyMap::mapsFunctionKeys()
     QCOMPARE(lanrdp::qtKeyToVirtualKey(Qt::Key_F1), quint16(0x70));
     QCOMPARE(lanrdp::qtKeyToVirtualKey(Qt::Key_F6), quint16(0x75));
     QCOMPARE(lanrdp::qtKeyToVirtualKey(Qt::Key_F12), quint16(0x7B));
+}
+
+// F13–F24 在 Win32 里有自己的 VK（0x7C..0x87），别落回「暂不支持」被丢掉。
+void TestKeyMap::mapsF13ToF24()
+{
+    QCOMPARE(lanrdp::qtKeyToVirtualKey(Qt::Key_F13), quint16(0x7C));
+    QCOMPARE(lanrdp::qtKeyToVirtualKey(Qt::Key_F18), quint16(0x81));
+    QCOMPARE(lanrdp::qtKeyToVirtualKey(Qt::Key_F24), quint16(0x87));
+}
+
+void TestKeyMap::mapsMediaVolumeAndBrowserKeys()
+{
+    using lanrdp::qtKeyToVirtualKey;
+
+    // 媒体控制键：系统只有一个 VK_MEDIA_PLAY_PAUSE，播放 / 暂停 / 切换都落到它
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_MediaNext), quint16(0xB0));
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_MediaPrevious), quint16(0xB1));
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_MediaStop), quint16(0xB2));
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_MediaTogglePlayPause), quint16(0xB3));
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_MediaPlay), quint16(0xB3));
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_MediaPause), quint16(0xB3));
+
+    // 音量键
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_VolumeMute), quint16(0xAD));
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_VolumeDown), quint16(0xAE));
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_VolumeUp), quint16(0xAF));
+
+    // 启动 / 浏览器 / 菜单 / 帮助
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_LaunchMail), quint16(0xB4));
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_LaunchMedia), quint16(0xB5));
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_Back), quint16(0xA6));
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_Forward), quint16(0xA7));
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_Refresh), quint16(0xA8));
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_Stop), quint16(0xA9));
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_Search), quint16(0xAA));
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_Favorites), quint16(0xAB));
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_Menu), quint16(0x5D));
+    QCOMPARE(qtKeyToVirtualKey(Qt::Key_Help), quint16(0x2F));
+}
+
+void TestKeyMap::marksMediaAndBrowserKeysExtended()
+{
+    for (const int key : {Qt::Key_MediaNext, Qt::Key_MediaPrevious, Qt::Key_MediaStop,
+                          Qt::Key_MediaTogglePlayPause, Qt::Key_VolumeMute, Qt::Key_VolumeDown,
+                          Qt::Key_VolumeUp, Qt::Key_LaunchMail, Qt::Key_LaunchMedia,
+                          Qt::Key_Back, Qt::Key_Forward, Qt::Key_Refresh, Qt::Key_Stop,
+                          Qt::Key_Search, Qt::Key_Favorites, Qt::Key_Menu}) {
+        QVERIFY2(lanrdp::qtKeyIsExtended(key),
+                 qPrintable(QStringLiteral("Qt::Key(%1) 应标记为扩展键（Win32 里带 E0 前缀）")
+                                .arg(key)));
+    }
 }
 
 void TestKeyMap::mapsPunctuationKeys()
@@ -215,7 +269,7 @@ void TestKeyMap::withoutScanCodeFallsBackToLeft()
 void TestKeyMap::returnsZeroForUnsupportedKeys()
 {
     QCOMPARE(lanrdp::qtKeyToVirtualKey(Qt::Key_unknown), quint16(0));
-    QCOMPARE(lanrdp::qtKeyToVirtualKey(Qt::Key_MediaPlay), quint16(0));
+    QCOMPARE(lanrdp::qtKeyToVirtualKey(Qt::Key_Play), quint16(0));
 }
 
 QTEST_GUILESS_MAIN(TestKeyMap)

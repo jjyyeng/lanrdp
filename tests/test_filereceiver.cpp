@@ -38,6 +38,8 @@ private slots:
 
     // 多控制端并行传输的隔离
     void secondSessionDoesNotInterruptFirst();
+    // 同一来源 Receiving 中再来一帧 HEADER（旧笔打断 + 新笔必须正常建起）
+    void sameSessionNewHeaderInterruptsAndReplaces();
     void abortOfOtherSessionKeepsTransferAlive();
     void sameTransferIdFromTwoSessionsStaysSeparate();
     void unknownSessionFrameIsIgnored();
@@ -49,6 +51,16 @@ private slots:
 
     // 收完的条目必须扔掉（key 是裸指针，地址会被下一条连接复用）
     void concludeDropsFinishedTransferEntry();
+
+    // 单连接累计接收上限（F-7）
+    void sessionQuotaRejectsExceedingFile();
+    void failedTransferDoesNotConsumeSessionQuota();
+    void abortSourceResetsSessionQuota();
+    void zeroSessionQuotaDisablesLimit();
+
+    // 取消传输（F-8）：发送端 FILE_CANCEL ⇒ 立刻清理半截文件并说明原因
+    void cancelFrameDropsPartialFileAndReportsWhy();
+    void cancelForAnotherTransferIsIgnored();
 };
 
 namespace {
@@ -74,6 +86,14 @@ lanrdp::Frame makeEndFrame(quint32 id, quint64 bytesSent, const QByteArray &sha)
     lanrdp::Frame frame;
     frame.type    = static_cast<quint8>(lanrdp::FrameType::FileEnd);
     frame.payload = lanrdp::encodeFileEnd(lanrdp::FileEnd{id, bytesSent, sha});
+    return frame;
+}
+
+lanrdp::Frame makeCancelFrame(quint32 id)
+{
+    lanrdp::Frame frame;
+    frame.type    = static_cast<quint8>(lanrdp::FrameType::FileCancel);
+    frame.payload = lanrdp::encodeFileCancel(id);
     return frame;
 }
 
@@ -544,6 +564,57 @@ void TestFileReceiver::secondSessionDoesNotInterruptFirst()
     QVERIFY(got.contains(contentB));
 }
 
+// 同一来源上一笔还在 Receiving 时又发来合法 HEADER：旧笔按「被新的传输打断」收掉，
+// 新笔必须正常建起并收完。conclude() 会 erase 旧条目 —— 修之前 handleHeader 仍握着
+// 已销毁条目的引用，继续写它的字段（真实堆 UAF）。
+void TestFileReceiver::sameSessionNewHeaderInterruptsAndReplaces()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    lanrdp::FileReceiver receiver(dir.path());
+
+    struct Outcome
+    {
+        bool    ok = false;
+        QString path;
+        QString message;
+    };
+    QVector<Outcome> outcomes;
+    QObject::connect(&receiver, &lanrdp::FileReceiver::finished, &receiver,
+                     [&outcomes](bool ok, const QString &path, const QString &message) {
+                         outcomes.append(Outcome{ok, path, message});
+                     });
+
+    const QByteArray contentA = makeContent(4096);
+    const QByteArray contentB = makeContent(2048);
+    const auto       framesA  = buildTransfer(1, QStringLiteral("first.bin"), contentA);
+    const auto       framesB  = buildTransfer(2, QStringLiteral("second.bin"), contentB);
+
+    // A 开始传输（HEADER + 第一块），状态留在 Receiving
+    QVERIFY(receiver.onFrame(sourceA(), framesA.at(0)));
+    QVERIFY(receiver.onFrame(sourceA(), framesA.at(1)));
+    QVERIFY(receiver.busy(sourceA()));
+
+    // 同一来源直接来一帧新的合法 HEADER —— 旧笔被打断
+    QVERIFY(receiver.onFrame(sourceA(), framesB.at(0)));
+
+    QCOMPARE(outcomes.size(), 1);
+    QVERIFY2(!outcomes.at(0).ok, "旧的一笔应当判失败");
+    QVERIFY2(outcomes.at(0).message.contains(QStringLiteral("打断")),
+             qPrintable(outcomes.at(0).message));
+    QVERIFY2(!QFileInfo::exists(outcomes.at(0).path), "旧的残file应当被删掉");
+
+    // 新笔继续发完
+    for (int i = 1; i < framesB.size(); ++i)
+        QVERIFY(receiver.onFrame(sourceA(), framesB.at(i)));
+
+    QCOMPARE(outcomes.size(), 2);
+    QVERIFY2(outcomes.at(1).ok, qPrintable(outcomes.at(1).message));
+    QCOMPARE(readAll(outcomes.at(1).path), contentB);
+    QCOMPARE(receiver.trackedTransfers(), 0);
+}
+
 // abort(某个来源) 只能清掉那一份，不得连累别人。
 void TestFileReceiver::abortOfOtherSessionKeepsTransferAlive()
 {
@@ -789,6 +860,228 @@ void TestFileReceiver::concludeDropsFinishedTransferEntry()
         QCOMPARE(receiver.trackedTransfers(), 0);
         QCOMPARE(receiver.activeCount(), 0);
     }
+}
+
+// 单连接累计上限：按成功收完的文件大小累加；超过后新 HEADER 在建文件之前就拒收。
+// 额度按来源隔离 —— 一条连接用完额度不影响另一条连接。
+void TestFileReceiver::sessionQuotaRejectsExceedingFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    lanrdp::FileReceiver receiver(dir.path());
+    QCOMPARE(receiver.maxSessionBytes(), quint64(8) * 1024 * 1024 * 1024);
+    receiver.setMaxSessionBytes(2048);
+
+    Result result;
+    capture(&receiver, &result);
+
+    const lanrdp::FileReceiver::Source from = sourceA();
+    const QByteArray content = makeContent(1500);
+
+    for (const lanrdp::Frame &f : buildTransfer(1, QStringLiteral("first.bin"), content))
+        QVERIFY(receiver.onFrame(from, f));
+    QCOMPARE(result.count, 1);
+    QVERIFY2(result.ok, qPrintable(result.message));
+    QCOMPARE(receiver.sessionReceivedBytes(from), quint64(1500));
+
+    // 第二笔 600 字节：1500 + 600 > 2048 ⇒ 建文件之前拒收，目录里不多出东西
+    result = Result{};
+    const QByteArray second = makeContent(600);
+    for (const lanrdp::Frame &f : buildTransfer(2, QStringLiteral("second.bin"), second))
+        QVERIFY(receiver.onFrame(from, f));
+    QCOMPARE(result.count, 1);
+    QVERIFY2(!result.ok, "超过单连接累计上限必须拒收");
+    QVERIFY2(result.message.contains(QStringLiteral("超过本次连接的接收总量上限")),
+             qPrintable(result.message));
+    QCOMPARE(QDir(dir.path()).entryList(QDir::Files).size(), 1);
+    QVERIFY(!QFileInfo::exists(QDir(dir.path()).absoluteFilePath(QStringLiteral("second.bin"))));
+    QCOMPARE(receiver.sessionReceivedBytes(from), quint64(1500));   // 被拒的那笔不占额度
+
+    // 另一条来源的额度独立：sourceB 仍可正常收 1500 字节
+    result = Result{};
+    for (const lanrdp::Frame &f : buildTransfer(3, QStringLiteral("other.bin"), content))
+        QVERIFY(receiver.onFrame(sourceB(), f));
+    QCOMPARE(result.count, 1);
+    QVERIFY2(result.ok, qPrintable(result.message));
+    QCOMPARE(receiver.sessionReceivedBytes(sourceB()), quint64(1500));
+    QCOMPARE(receiver.sessionReceivedBytes(from), quint64(1500));
+}
+
+// 失败 / 被打断的传输残file会被删掉，不占磁盘 ⇒ 也不占额度。
+void TestFileReceiver::failedTransferDoesNotConsumeSessionQuota()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    lanrdp::FileReceiver receiver(dir.path());
+    receiver.setMaxSessionBytes(2048);
+
+    Result result;
+    capture(&receiver, &result);
+
+    const lanrdp::FileReceiver::Source from = sourceA();
+    const QByteArray content = makeContent(1500);
+
+    // 校验失败的那一笔：声明 1500 字节，但 sha 对不上 ⇒ 失败、残file已删
+    for (const lanrdp::Frame &f : buildTransfer(1, QStringLiteral("bad.bin"), content,
+                                                QByteArray(32, '\x11')))
+        QVERIFY(receiver.onFrame(from, f));
+    QCOMPARE(result.count, 1);
+    QVERIFY(!result.ok);
+    QCOMPARE(receiver.sessionReceivedBytes(from), quint64(0));
+    QCOMPARE(QDir(dir.path()).entryList(QDir::Files).size(), 0);
+
+    // 若失败那笔计入了额度，下面这笔 1500 字节就会因 1500+1500>2048 被拒
+    result = Result{};
+    for (const lanrdp::Frame &f : buildTransfer(2, QStringLiteral("good.bin"), content))
+        QVERIFY(receiver.onFrame(from, f));
+    QCOMPARE(result.count, 1);
+    QVERIFY2(result.ok, qPrintable(result.message));
+    QCOMPARE(receiver.sessionReceivedBytes(from), quint64(1500));
+}
+
+// 连接断开时清掉该来源的额度（重连是一条新会话）；停机 abort() 清全部。
+void TestFileReceiver::abortSourceResetsSessionQuota()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    lanrdp::FileReceiver receiver(dir.path());
+    receiver.setMaxSessionBytes(2048);
+
+    Result result;
+    capture(&receiver, &result);
+
+    const lanrdp::FileReceiver::Source from = sourceA();
+    const QByteArray content = makeContent(1500);
+
+    for (const lanrdp::Frame &f : buildTransfer(1, QStringLiteral("a.bin"), content))
+        QVERIFY(receiver.onFrame(from, f));
+    QCOMPARE(result.count, 1);
+    QVERIFY(result.ok);
+    QCOMPARE(receiver.sessionReceivedBytes(from), quint64(1500));
+
+    // 断连路径：只清这一路
+    receiver.abort(from);
+    QCOMPARE(receiver.sessionReceivedBytes(from), quint64(0));
+
+    // 新会话再收一笔 1500 字节必须成功（此时旧文件还在，文件名会被去重）
+    result = Result{};
+    for (const lanrdp::Frame &f : buildTransfer(2, QStringLiteral("a.bin"), content))
+        QVERIFY(receiver.onFrame(from, f));
+    QCOMPARE(result.count, 1);
+    QVERIFY2(result.ok, qPrintable(result.message));
+    QCOMPARE(receiver.sessionReceivedBytes(from), quint64(1500));
+
+    // 停机路径：清全部
+    receiver.abort();
+    QCOMPARE(receiver.sessionReceivedBytes(from), quint64(0));
+}
+
+// 0 = 不限制（与单文件上限同口径）。
+void TestFileReceiver::zeroSessionQuotaDisablesLimit()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    lanrdp::FileReceiver receiver(dir.path());
+    receiver.setMaxSessionBytes(0);
+    QCOMPARE(receiver.maxSessionBytes(), quint64(0));
+
+    Result result;
+    capture(&receiver, &result);
+
+    const lanrdp::FileReceiver::Source from = sourceA();
+    const QByteArray content = makeContent(1500);
+
+    for (int round = 0; round < 3; ++round) {
+        result = Result{};
+        for (const lanrdp::Frame &f : buildTransfer(quint32(round + 1),
+                                                    QStringLiteral("unlimited-%1.bin").arg(round),
+                                                    content))
+            QVERIFY(receiver.onFrame(from, f));
+        QCOMPARE(result.count, 1);
+        QVERIFY2(result.ok, qPrintable(result.message));
+    }
+    QCOMPARE(receiver.sessionReceivedBytes(from), quint64(4500));
+}
+
+// 发送端点了取消（或中止）就发 FILE_CANCEL：接收端必须立刻按失败收场 ——
+// 删半截文件、停超时定时器，不必干等 30 秒无块超时。
+void TestFileReceiver::cancelFrameDropsPartialFileAndReportsWhy()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    lanrdp::FileReceiver receiver(dir.path());
+    Result result;
+    capture(&receiver, &result);
+
+    const lanrdp::FileReceiver::Source from = sourceA();
+    const QByteArray content = makeContent(4096);
+
+    QVERIFY(receiver.onFrame(from, makeHeaderFrame(77, QStringLiteral("part.bin"),
+                                                   quint64(content.size()))));
+    QVERIFY(receiver.onFrame(from, makeChunkFrame(77, 0, content.mid(0, 1024))));
+    QVERIFY(receiver.busy(from));
+    const QString partial = QDir(dir.path()).absoluteFilePath(QStringLiteral("part.bin"));
+    QVERIFY2(QFileInfo::exists(partial), "发了一块之后磁盘上应当有半截文件");
+
+    QVERIFY(receiver.onFrame(from, makeCancelFrame(77)));
+    QCOMPARE(result.count, 1);
+    QVERIFY2(!result.ok, "对方取消了不能说成接收成功");
+    QVERIFY2(result.message.contains(QStringLiteral("对方取消了发送")),
+             qPrintable(result.message));
+    QVERIFY(!receiver.busy(from));
+    QVERIFY2(!QFileInfo::exists(partial), "取消后半截文件必须立刻删掉");
+    QCOMPARE(QDir(dir.path()).entryList(QDir::Files).size(), 0);
+    QCOMPARE(receiver.sessionReceivedBytes(from), quint64(0));   // 取消不占额度
+
+    // 迟到 / 重复的取消：条目已收掉，不能再 emit 第二次
+    QVERIFY(receiver.onFrame(from, makeCancelFrame(77)));
+    QCOMPARE(result.count, 1);
+}
+
+// transferId 对不上或载荷非法的取消帧必须忽略 —— 迟到的旧取消不该打断新一笔传输。
+void TestFileReceiver::cancelForAnotherTransferIsIgnored()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    lanrdp::FileReceiver receiver(dir.path());
+    Result result;
+    capture(&receiver, &result);
+
+    const lanrdp::FileReceiver::Source from = sourceA();
+    const QByteArray content = makeContent(4096);
+    QVERIFY(receiver.onFrame(from, makeHeaderFrame(91, QStringLiteral("keep.bin"),
+                                                   quint64(content.size()))));
+    QVERIFY(receiver.onFrame(from, makeChunkFrame(91, 0, content.mid(0, 1024))));
+
+    // 另一个 transferId
+    QVERIFY(receiver.onFrame(from, makeCancelFrame(92)));
+    QCOMPARE(result.count, 0);
+    QVERIFY2(receiver.busy(from), "别的传输的取消不该打断这一笔");
+
+    // 非法载荷（只有 3 字节）
+    lanrdp::Frame bad;
+    bad.type    = static_cast<quint8>(lanrdp::FrameType::FileCancel);
+    bad.payload = QByteArray("bad");
+    QVERIFY(receiver.onFrame(from, bad));
+    QCOMPARE(result.count, 0);
+    QVERIFY(receiver.busy(from));
+
+    // 没有来源的取消帧不崩、不生效
+    QVERIFY(receiver.onFrame(nullptr, makeCancelFrame(91)));
+    QVERIFY(receiver.busy(from));
+
+    // 正确的取消才生效
+    QVERIFY(receiver.onFrame(from, makeCancelFrame(91)));
+    QCOMPARE(result.count, 1);
+    QVERIFY(!result.ok);
+    QVERIFY(!receiver.busy(from));
+    QVERIFY(QDir(dir.path()).entryList(QDir::Files).isEmpty());
 }
 
 QTEST_GUILESS_MAIN(TestFileReceiver)

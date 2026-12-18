@@ -5,6 +5,7 @@
 #include "protocol/ScreenControl.h"
 
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QImage>
 #include <QObject>
 #include <QRect>
@@ -131,6 +132,14 @@ public:
     // 区别只在**不发剪贴板清单** —— 那批是「要凑齐写对方剪贴板」的，这几个不是。
     bool sendFilesToHolder(const QStringList &paths);
 
+    // 取消正在发给持有者的文件：中止在途那份（对端立刻清理半截文件）并清空队列。
+    void cancelSendToHolder();
+
+    // 文件发送速率上限（字节/秒，0 = 不限；两个方向共用同一个设置值）。
+    // 写访问器：宿主线程调用（GUI 走 postToHost）。
+    void    setSendRateLimitBytesPerSecond(quint64 bytesPerSec);
+    quint64 sendRateLimitBytesPerSecond() const { return sendRateBytesPerSec_; }
+
     // 现在有没有人持令牌（= 有没有能接收剪贴板文件的那一端）。纯读，给 UI 判按钮用。
     bool hasInputHolder() const { return holderSession() != nullptr; }
 
@@ -163,6 +172,14 @@ public:
     quint64 bytesSent() const;
     quint64 injectedCount() const { return injectedCount_; }
     quint64 injectFailedCount() const { return injectFailedCount_; }
+    quint64 inputThrottledCount() const { return inputThrottledCount_; }
+
+    // 输入注入令牌桶：每秒 perSecond 次、可突发 burst 次（默认 500 / 32）。
+    // 只限非「释放类」事件 —— 拦住抬起会把对端的键卡住。写访问器，宿主线程调用。
+    void setInputRateLimit(int perSecond, int burst);
+    // 「操作权请求被拒」日志按会话限频的间隔（默认 5000 ms；0 = 不限频）。
+    // 同一会话在窗口内被拒多次只记一行，下一行带上期间漏记的次数。
+    void setTokenRejectLogIntervalMs(int ms);
     QString sourceInfo() const;
     QString codecInfo() const;
 
@@ -241,6 +258,10 @@ private:
     // ⚠️ 键盘与鼠标必须一起补：鼠标键卡住顶多拖拽不松手，修饰键卡住会让被控端
     // 后续**所有**输入变形，而且键盘没有任何自动恢复的途径。
     void releaseStuckInput(const QString &reason);
+    // 注入令牌桶取一枚令牌（空桶返回 false）。见 setInputRateLimit()。
+    bool takeInputToken();
+    // 按会话限频地记录一次「操作权请求被拒」。见 setTokenRejectLogIntervalMs()。
+    void logTokenReject(Session *session, const QString &reason);
     // 当前状态的快照 + 推给 UI。任何会改变状态的路径收尾都要调一次 notifyUi()。
     UiState uiState() const;
     void    notifyUi();
@@ -274,6 +295,7 @@ private:
     // 反向发文件（被控端 → 正在操作本机的那一端）。只在有人持令牌时才用得上；
     // 剪贴板那批与机主手挑的都走这一个队列（一次只能传一份，混两个队列会撞）。
     FileSendQueue  *senderToHolder_ = nullptr;
+    quint64         sendRateBytesPerSec_ = 0;
 
     // 隐私遮挡状态（见 setPrivacyCurtain）。`curtainLockedInput_` 只表达
     // 「这一次的锁是我加的」—— 机主自己锁的那种，退出遮挡时不能被我解开。
@@ -287,6 +309,26 @@ private:
 
     TokenGate tokenGate_;
     std::unordered_map<Session *, TokenGate::Token> tokenIds_;
+
+    // 输入注入令牌桶（见 setInputRateLimit）。
+    int           inputRatePerSec_   = 500;
+    int           inputBurst_        = 32;
+    double        inputTokens_       = 32.0;
+    QElapsedTimer inputTokenClock_;
+    qint64        inputTokenRefillAtNs_ = 0;
+    quint64       inputThrottledCount_  = 0;
+    quint64       inputThrottleDroppedSinceLog_ = 0;
+    QElapsedTimer inputThrottleLogClock_;
+
+    // 「操作权请求被拒」日志的按会话限频状态。
+    struct RejectLogState
+    {
+        qint64  lastMs     = -1;   // -1 = 还没记过
+        quint64 suppressed = 0;    // 本窗口内被限频吞掉的次数
+    };
+    int                                   rejectLogIntervalMs_ = 5000;
+    QElapsedTimer                         rejectLogClock_;
+    std::unordered_map<Session *, RejectLogState> rejectLogState_;
 
     QTimer *idleTimer_    = nullptr;  // 5 s：空闲持有者的兜底判定
     QTimer *statsTimer_   = nullptr;  // 1 s：把统计推给 UI（跨线程不能按需读取）

@@ -113,6 +113,12 @@ public:
     void setSession(Session *session);
     Session *session() const { return session_; }
 
+    // 总开关（【设置…】→「同步剪贴板」，默认开）。
+    // 关闭时两个方向都停：本机复制不外发，收到的帧按类型吞掉但不写本机剪贴板、
+    // 不记待发文件、不凑接收批；关闭瞬间会清掉待发与未凑齐的批。
+    void setEnabled(bool enabled);
+    bool isEnabled() const { return enabled_; }
+
     // 直接注入发送通道（单测用，替代 setSession）。
     void setFrameSink(FrameSink sink);
 
@@ -173,6 +179,7 @@ private:
     Session       *session_ = nullptr;
     FrameSink      sink_;
     QTimer        *assembleTimer_ = nullptr;
+    bool           enabled_ = true;
     bool           applyingRemote_ = false;
     QString        lastSynced_;      // 上次「收发」过的文本（双向去重）
     QStringList    lastFiles_;       // 上次「收发」过的文件清单（双向去重）

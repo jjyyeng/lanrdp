@@ -66,6 +66,10 @@ public:
     // 但它们共用一个图标。挤在同一颗按钮上的话，待发状态下「挑文件」这个入口就没了。
     QToolButton *sendFileButton() const { return sendFileButton_; }
 
+    // 【发送文字】：点开输入一段文字直接发给对方（文本直送）。
+    // 中文等输入法组字在远端起不了字，走这里绕开输入法（协议 v7 INPUT_TEXT）。
+    QToolButton *textButton() const { return textButton_; }
+
     // 剪贴板里有 N 个文件等着发。按钮据此换图形颜色与悬停提示 —— 条上没有文字，
     // 状态只能落在图形上。0 = 回到「选文件发送」的常态。
     void setClipboardFilesPending(int count);
@@ -161,6 +165,9 @@ signals:
     // 承载信号的目的是让「挑文件的对话框」仍留在上层 —— 本类不弹任何对话框。
     void pickFileRequested(RemoteView *self);
 
+    // 【发送文字】被点了：这一格要打开发送文字对话框（仍由上层弹 + 发）。
+    void textSendRequested(RemoteView *self);
+
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
@@ -198,6 +205,7 @@ private:
     QMenu       *sendFileMenu_       = nullptr;
     QAction     *pickFileAction_     = nullptr;
     int          clipboardPending_   = 0;        // 待发文件数（>0 时按钮变强调色）
+    QToolButton *textButton_         = nullptr;  // 发送文字（文本直送）
     QToolButton *disconnectButton_   = nullptr;  // 断开
     QToolButton *retryButton_        = nullptr;  // 重连
     QToolButton *closeCellButton_    = nullptr;  // 关闭

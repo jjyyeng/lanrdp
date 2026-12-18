@@ -47,6 +47,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QCoreApplication>
+#include <QDesktopServices>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileDialog>
@@ -56,7 +57,9 @@
 #include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
+#include <QPointer>
 #include <QProgressBar>
+#include <QPushButton>
 #include <QResizeEvent>
 #include <QShowEvent>
 #include <QStatusBar>
@@ -65,6 +68,7 @@
 #include <QThread>
 #include <QTimer>
 #include <QToolButton>
+#include <QUrl>
 #include <QVector>
 #include <QWidget>
 
@@ -195,12 +199,16 @@ MainWindow::MainWindow(const QString &logFilePath, const QString &sessionFilePat
             autoReconnectOn_ = *on;
         if (const auto on = sessionStore_.loadAppSwitch(lanrdp::appReceiveAudioKey()))
             audioEnabled_ = *on;
+        if (const auto on = sessionStore_.loadAppSwitch(lanrdp::appClipboardSyncKey()))
+            clipboardSyncOn_ = *on;
         if (const auto on = sessionStore_.loadAppSwitch(lanrdp::appTrayResidentKey()))
             trayResident_ = *on;
         if (const auto on = sessionStore_.loadAppSwitch(lanrdp::appSingleInstanceKey()))
             singleInstance_ = *on;
         if (const auto on = sessionStore_.loadAppSwitch(lanrdp::appAutoStartKey()))
             autoStartOn_ = *on;
+        if (const auto limit = sessionStore_.loadAppNumber(lanrdp::appSendRateLimitKey()))
+            sendRateLimit_ = quint64(qMax<qint64>(0, *limit));
 
         // 自启项**跟着配置文件走**：配置文件不是默认那一份（单测传进来的临时 ini）时
         // 写测试键 —— 否则跑一次界面测试就往用户真实的自启列表里塞一条测试 exe，
@@ -304,6 +312,7 @@ MainWindow::MainWindow(const QString &logFilePath, const QString &sessionFilePat
     //（见 `HostController` 的线程纪律）。线程一起来就该按这套配置跑。
     host_->setReceiveDir(hostRecvDir_);
     host_->setCodec(hostUseH264_, hostBitrate_);
+    host_->setSendRateLimitBytesPerSecond(sendRateLimit_);
 
     host_->moveToThread(hostThread_);
     // 对象归属工作线程 ⇒ 只能在**那个线程**里销毁：Qt 官方范式。
@@ -354,10 +363,17 @@ MainWindow::MainWindow(const QString &logFilePath, const QString &sessionFilePat
                 endProgress(recvProgress_);
                 if (ok) {
                     log(QStringLiteral("文件已接收并校验通过：%1").arg(path));
-                    // 带上文件名：只写「文件接收完成」时，用户还得去接收目录里
-                    // 按时间翻（自定义目录更容易迷路），而路径只出现在日志文件里。
-                    setStatusText(tr("文件接收完成：%1")
-                                      .arg(QFileInfo(path).fileName()));
+                    // 强提示：文件名 + 落盘目录都摊在状态栏（路径同时留在日志里）；
+                    // 托盘可见时再弹一次气泡，避免窗口被最小化后毫无感知。
+                    const QString dir = QFileInfo(path).absolutePath();
+                    setStatusText(tr("文件接收完成：%1（已保存到 %2）")
+                                      .arg(QFileInfo(path).fileName(), dir));
+                    if (tray_)
+                        tray_->notify(tr("收到文件"),
+                                      tr("%1 已保存到 %2").arg(QFileInfo(path).fileName(), dir));
+                } else if (message == QStringLiteral("对方取消了发送")) {
+                    log(QStringLiteral("对方取消了文件发送"));
+                    setStatusText(tr("对方取消了文件发送"));
                 } else {
                     log(QStringLiteral("文件接收失败：%1").arg(message));
                     setStatusText(tr("文件接收失败"));
@@ -375,6 +391,8 @@ MainWindow::MainWindow(const QString &logFilePath, const QString &sessionFilePat
                 log(QStringLiteral("开始发送文件：%1（%2）").arg(name, humanBytes(total)));
                 setStatusText(tr("发送中：%1").arg(name));
                 beginProgress(sendProgress_, tr("发送中"), name, total);
+                hostSendingFiles_ = true;
+                updateSendCancelButton();
             });
     connect(host_, &lanrdp::HostController::fileSendProgress, this,
             [this](quint64 sent, quint64 total) {
@@ -389,6 +407,8 @@ MainWindow::MainWindow(const QString &logFilePath, const QString &sessionFilePat
     connect(host_, &lanrdp::HostController::fileSendFinished, this,
             [this](bool ok, const QString &path, const QString &message) {
                 endProgress(sendProgress_);
+                hostSendingFiles_ = false;
+                updateSendCancelButton();
                 if (ok) {
                     log(QStringLiteral("文件已发送并校验通过：%1").arg(path));
                     setStatusText(tr("文件已发给对方：%1").arg(QFileInfo(path).fileName()));
@@ -396,6 +416,9 @@ MainWindow::MainWindow(const QString &logFilePath, const QString &sessionFilePat
                     //（被控端没有那颗按钮，留着也没处点）。
                     if (clipboardSync_)
                         clipboardSync_->discardPendingLocalFiles();
+                } else if (message == QStringLiteral("已取消发送")) {
+                    log(QStringLiteral("已取消发送文件"));
+                    setStatusText(tr("已取消发送文件"));
                 } else {
                     log(QStringLiteral("发送文件失败：%1").arg(message));
                     setStatusText(tr("发送文件失败"));
@@ -600,6 +623,18 @@ void MainWindow::buildUi()
     sendProgress_->setVisible(false);
     statusBar()->addPermanentWidget(sendProgress_);
 
+    // 【取消】紧挨发送进度条右侧：只在往外发文件时出现（隐藏时不占宽度）。
+    // 状态栏共一条发送进度条，按钮也就只有这一颗 —— 两个方向按「谁在发」分派。
+    sendCancelButton_ = new QPushButton(tr("取消"), this);
+    sendCancelButton_->setObjectName(QStringLiteral("sendCancelButton"));
+    sendCancelButton_->setToolTip(tr(
+        "取消正在发送的文件（这一批里还没发的也不再发）。\n"
+        "对方正在接收的那半截文件会立刻被清理。"));
+    sendCancelButton_->setVisible(false);
+    connect(sendCancelButton_, &QPushButton::clicked, this,
+            &MainWindow::cancelActiveFileSend);
+    statusBar()->addPermanentWidget(sendCancelButton_);
+
     // 【被控】菜单（排在【视图】之前 —— 角色动作比视图偏好更上层）
     buildHostMenu();
     buildViewMenu();   // 悬浮条显隐入口
@@ -775,6 +810,9 @@ void MainWindow::wireView(lanrdp::RemoteView *v)
     // 它存在的全部意义就是「我现在不想发剪贴板那批」。
     connect(v, &lanrdp::RemoteView::pickFileRequested, this,
             [this](lanrdp::RemoteView *which) { pickAndSendFile(which); });
+    // 【发送文字】：文本直送（INPUT_TEXT）—— 中文等输入法在远端起不了字，走这里。
+    connect(v, &lanrdp::RemoteView::textSendRequested, this,
+            [this](lanrdp::RemoteView *which) { openTextSendDialog(which); });
     connect(v->releaseTokenButton(), &QToolButton::clicked, this, [this, v] {
         if (auto *c = connectionOf(v))
             c->releaseToken();
@@ -1024,6 +1062,15 @@ void MainWindow::buildHostMenu()
     connect(sendToHolderAction_, &QAction::triggered, this,
             &MainWindow::pickFilesToSendToHolder);
 
+    // 接收目录的直达入口：收到的文件默认落在下载目录（或启动时选的目录），
+    // 与「接收完成」的强提示配套 —— 用户不用自己去翻那个路径。
+    openReceiveDirAction_ = hostMenu_->addAction(tr("打开接收目录"));
+    openReceiveDirAction_->setObjectName(QStringLiteral("actionOpenReceiveDir"));
+    openReceiveDirAction_->setStatusTip(tr(
+        "在资源管理器中打开接收目录，查看对方发来的文件"));
+    connect(openReceiveDirAction_, &QAction::triggered, this,
+            &MainWindow::openReceiveDirectory);
+
     // 隐私遮挡。⛔ 不进【设置…】：这是「按一下就生效」的动作，不是偏好
     //（守住「别再加第六个开关」）。排在最后 —— 上面几项是「谁能操作 / 要发什么」，
     // 这一项是「把这一切都挡住」，是菜单里最重的一下。
@@ -1123,6 +1170,7 @@ void MainWindow::refreshViewUi()
         v->tokenStatusButton()->setVisible(live);
         v->releaseTokenButton()->setVisible(live);
         v->sendFileButton()->setVisible(live);
+        v->textButton()->setVisible(live);
         // 新出现的格子也要拿到当前状态：剪贴板里有待发文件时，这颗按钮是强调色。
         v->setClipboardFilesPending(clipboardSync_
                                         ? int(clipboardSync_->pendingLocalFiles().size())
@@ -1453,6 +1501,11 @@ void MainWindow::retranslateUi()
         sendToHolderAction_->setStatusTip(tr(
             "把文件发给正在操作本机的对方；文件保存到对方的接收目录，完成后自动校验完整性"));
     }
+    if (openReceiveDirAction_) {
+        openReceiveDirAction_->setText(tr("打开接收目录"));
+        openReceiveDirAction_->setStatusTip(tr(
+            "在资源管理器中打开接收目录，查看对方发来的文件"));
+    }
     // 黑窗上的那两句也是 tr()：语言变了必须重画（它盖着整块屏幕，用户只会看到
     // 一句旧语言的话，没有任何别的线索）。
     if (curtain_) {
@@ -1473,6 +1526,12 @@ void MainWindow::retranslateUi()
     if (sendProgress_) {
         sendProgress_->setToolTip(tr("正在向对方发送文件。\n"
                                      "也可以将文件拖入画面发送。"));
+    }
+    if (sendCancelButton_) {
+        sendCancelButton_->setText(tr("取消"));
+        sendCancelButton_->setToolTip(tr(
+            "取消正在发送的文件（这一批里还没发的也不再发）。\n"
+            "对方正在接收的那半截文件会立刻被清理。"));
     }
 
     // 状态栏正文是动态的（传输进度 / 连接结果），只有「仍停在空闲态」时才换成新语言的写法 ——
@@ -1668,6 +1727,69 @@ void MainWindow::persistAppSwitch(const QString &key, bool on)
         log(QStringLiteral("⚠ 开关未能保存（%1，键 %2）：下次启动会回到上一次的值。")
                 .arg(sessionStore_.filePath(), key));
     }
+}
+
+void MainWindow::persistAppNumber(const QString &key, qint64 value)
+{
+    if (!sessionStore_.isEnabled())
+        return;
+
+    if (!sessionStore_.saveAppNumber(key, value)) {
+        log(QStringLiteral("⚠ 设置未能保存（%1，键 %2）：下次启动会回到上一次的值。")
+                .arg(sessionStore_.filePath(), key));
+    }
+}
+
+void MainWindow::applySendRateLimit()
+{
+    for (lanrdp::RemoteView *v : std::as_const(views_)) {
+        if (!v)
+            continue;
+        if (auto *c = connectionOf(v))
+            c->setSendRateLimitBytesPerSecond(sendRateLimit_);
+    }
+    postToHost([limit = sendRateLimit_](lanrdp::HostController *h) {
+        h->setSendRateLimitBytesPerSecond(limit);
+    });
+}
+
+bool MainWindow::anyFileSendActive() const
+{
+    if (hostSendingFiles_)
+        return true;
+    for (lanrdp::RemoteView *v : views_) {
+        if (!v)
+            continue;
+        if (auto *c = connectionOf(v); c && c->sendingFiles())
+            return true;
+    }
+    return false;
+}
+
+void MainWindow::updateSendCancelButton()
+{
+    if (sendCancelButton_)
+        sendCancelButton_->setVisible(anyFileSendActive());
+}
+
+void MainWindow::cancelActiveFileSend()
+{
+    // 控制端方向：凡是在发的格子都取消（状态栏只有一颗按钮，点了就是「都别发了」）。
+    bool anyCancelled = false;
+    for (lanrdp::RemoteView *v : std::as_const(views_)) {
+        if (!v)
+            continue;
+        if (auto *c = connectionOf(v); c && c->sendingFiles()) {
+            c->cancelFileSend();
+            anyCancelled = true;
+        }
+    }
+    // 被控端方向：发给持有者的那批由宿主线程停。
+    if (hostSendingFiles_)
+        postToHost([](lanrdp::HostController *h) { h->cancelSendToHolder(); });
+    if (!anyCancelled && !hostSendingFiles_)
+        return;
+    log(QStringLiteral("已请求取消正在发送的文件"));
 }
 
 namespace {
@@ -1873,6 +1995,8 @@ void MainWindow::wireConnection(lanrdp::RemoteView *view)
     if (!c)
         return;
 
+    c->setSendRateLimitBytesPerSecond(sendRateLimit_);
+
     connect(c, &lanrdp::ClientConnection::logMessage,
             this, [this](const QString &line) { log(line); });
     connect(c, &lanrdp::ClientConnection::statusMessage,
@@ -1933,6 +2057,24 @@ void MainWindow::wireConnection(lanrdp::RemoteView *view)
                 emit frameReceived(sourceSize, bytes);
             });
 
+    // 远端光标（v8）：位置与形状独立于画面帧，直接叠到这一格的渲染器上。
+    connect(c, &lanrdp::ClientConnection::cursorPosChanged,
+            this, [this, view](bool visible, quint16 nx, quint16 ny) {
+                if (view)
+                    view->renderer()->setRemoteCursorPos(visible, nx, ny);
+            });
+    connect(c, &lanrdp::ClientConnection::cursorShapeChanged,
+            this, [this, view](const lanrdp::CursorShape &shape) {
+                if (view)
+                    view->renderer()->setRemoteCursorShape(lanrdp::cursorShapeImage(shape),
+                                                           shape.normW, shape.normH);
+            });
+    connect(c, &lanrdp::ClientConnection::cursorReset,
+            this, [this, view]() {
+                if (view)
+                    view->renderer()->resetRemoteCursor();
+            });
+
     connect(c, &lanrdp::ClientConnection::clipboardReceived,
             this, [this](const lanrdp::Frame &frame) {
                 if (clipboardSync_)
@@ -1968,7 +2110,15 @@ void MainWindow::wireConnection(lanrdp::RemoteView *view)
                 endProgress(recvProgress_);
                 if (ok) {
                     log(QStringLiteral("对方发来的文件已接收并校验通过：%1").arg(path));
-                    setStatusText(tr("收到对方的文件：%1").arg(QFileInfo(path).fileName()));
+                    const QString dir = QFileInfo(path).absolutePath();
+                    setStatusText(tr("收到对方的文件：%1（已保存到 %2）")
+                                      .arg(QFileInfo(path).fileName(), dir));
+                    if (tray_)
+                        tray_->notify(tr("收到文件"),
+                                      tr("%1 已保存到 %2").arg(QFileInfo(path).fileName(), dir));
+                } else if (message == QStringLiteral("对方取消了发送")) {
+                    log(QStringLiteral("对方取消了文件发送"));
+                    setStatusText(tr("对方取消了文件发送"));
                 } else {
                     log(QStringLiteral("接收对方发来的文件失败：%1").arg(message));
                     setStatusText(tr("接收文件失败"));
@@ -1990,6 +2140,7 @@ void MainWindow::wireConnection(lanrdp::RemoteView *view)
                 log(QStringLiteral("开始发送文件：%1（%2）").arg(name, humanBytes(total)));
                 setStatusText(tr("发送中：%1").arg(name));
                 beginProgress(sendProgress_, tr("发送中"), name, total);
+                updateSendCancelButton();
             });
 
     auto lastTick = std::make_shared<QElapsedTimer>();
@@ -2010,9 +2161,13 @@ void MainWindow::wireConnection(lanrdp::RemoteView *view)
     connect(c, &lanrdp::ClientConnection::fileFinished,
             this, [this](bool ok, const QString &path, const QString &message) {
                 endProgress(sendProgress_);
+                updateSendCancelButton();
                 if (ok) {
                     log(QStringLiteral("文件已送达：%1").arg(QFileInfo(path).fileName()));
                     setStatusText(tr("文件发送完成"));
+                } else if (message == QStringLiteral("已取消发送")) {
+                    log(QStringLiteral("已取消发送文件"));
+                    setStatusText(tr("已取消发送文件"));
                 } else {
                     log(QStringLiteral("文件发送失败：%1").arg(message));
                     setStatusText(tr("文件发送失败"));
@@ -2168,11 +2323,13 @@ void MainWindow::openSettingsDialog()
 {
     lanrdp::SettingsDialog::Config cfg;
     cfg.autoReconnect  = autoReconnectOn_;
+    cfg.clipboardSync  = clipboardSyncOn_;
     cfg.receiveAudio   = audioEnabled_;
     cfg.trayResident   = trayResident_;
     cfg.singleInstance = singleInstance_;
     cfg.autoStart      = autoStartOn_;
     cfg.inputEnabled   = inputEnabled_;
+    cfg.sendRateLimit  = sendRateLimit_;
 
     lanrdp::SettingsDialog dlg(cfg, this);
     if (dlg.exec() != QDialog::Accepted)
@@ -2195,6 +2352,10 @@ void MainWindow::applySettings(const lanrdp::SettingsDialog::Config &picked)
         onAutoReconnectToggled(picked.autoReconnect);
         persistAppSwitch(lanrdp::appAutoReconnectKey(), picked.autoReconnect);
     }
+    if (picked.clipboardSync != clipboardSyncOn_) {
+        setClipboardSyncEnabled(picked.clipboardSync);
+        persistAppSwitch(lanrdp::appClipboardSyncKey(), picked.clipboardSync);
+    }
     if (picked.receiveAudio != audioEnabled_) {
         setReceiveAudioEnabled(picked.receiveAudio);
         persistAppSwitch(lanrdp::appReceiveAudioKey(), picked.receiveAudio);
@@ -2210,6 +2371,12 @@ void MainWindow::applySettings(const lanrdp::SettingsDialog::Config &picked)
     // 这一项**自己落盘**：写注册表失败时要回滚开关，落盘必须发生在「确实生效」之后。
     if (picked.autoStart != autoStartOn_)
         applyAutoStart(picked.autoStart);
+
+    if (picked.sendRateLimit != sendRateLimit_) {
+        sendRateLimit_ = picked.sendRateLimit;
+        applySendRateLimit();
+        persistAppNumber(lanrdp::appSendRateLimitKey(), qint64(sendRateLimit_));
+    }
 }
 
 // 把「启用远程键鼠控制」总开关注入到**每一格**（连接 + 渲染器）。
@@ -2827,6 +2994,64 @@ void MainWindow::pickAndSendFile(lanrdp::RemoteView *view)
         log(QStringLiteral("发送未启动（文件不可读，或连接已断开）"));
 }
 
+// 【发送文字】（文本直送）：中文等输入法组字在对方机器上起不了字（远端只收
+// VK + 扫描码），把一段文字按 UTF-16 码元直接送过去、由被控端用
+// KEYEVENTF_UNICODE 注入，才能与对方输入法无关（协议 v7 INPUT_TEXT）。
+//
+// 打开对话框时就先申请一次操作权：用户打字这几秒正好等令牌回来；
+// 发送时仍未持有（或键鼠开关没开 / 连接断了）则把原因回显在框里、**不关窗**
+// —— 用户刚打的字不能丢。
+void MainWindow::openTextSendDialog(lanrdp::RemoteView *view)
+{
+    auto *connection = connectionOf(view);
+    if (!connection || !connection->ready()) {
+        setStatusText(tr("还没有连上对方，不能发送文字"));
+        return;
+    }
+    if (!connection->hasToken())
+        connection->requestToken();
+
+    // 对话框是模态的，但连接可能在这期间断掉/重连：每次都通过 QPointer 重新确认。
+    QPointer<lanrdp::ClientConnection> conn(connection);
+    lanrdp::TextSendDialog dlg([this, conn](const QString &text) -> QString {
+        if (!conn || !conn->connected())
+            return tr("连接已断开。");
+        if (!conn->ready())
+            return tr("还没有连上对方，请稍候再试。");
+        if (!inputEnabled_)
+            return tr("键鼠控制未开启：请先在画面上点一下，再回来发送。");
+        if (!conn->hasToken()) {
+            conn->requestToken();
+            return tr("正在申请操作权，请稍候再点一次【发送】。");
+        }
+        if (!conn->sendText(text))
+            return tr("文字没有发送成功（内容为空、过长或连接已断开）。");
+        return QString();
+    }, this);
+
+    if (dlg.exec() == QDialog::Accepted) {
+        setStatusText(tr("已向对方发送 %1 个字符").arg(dlg.text().size()));
+        log(QStringLiteral("已向对方发送 %1 个字符的文字").arg(dlg.text().size()));
+    }
+}
+
+// 【被控 → 打开接收目录】：收到的文件默认落在这个目录里；与接收完成的状态栏
+// 强提示配套，用户不必自己去翻路径。目录不存在时先建出来再打开。
+void MainWindow::openReceiveDirectory()
+{
+    const QString dir = receiveDir();
+    if (dir.isEmpty() || !QDir().mkpath(dir)) {
+        setStatusText(tr("接收目录不可用：%1").arg(dir));
+        return;
+    }
+    const QString absolute = QDir(dir).absolutePath();
+    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(absolute))) {
+        setStatusText(tr("无法打开接收目录：%1").arg(absolute));
+        return;
+    }
+    log(QStringLiteral("已打开接收目录：%1").arg(absolute));
+}
+
 // 被控端主动发文件（【被控 → 发送文件…】）。
 //
 // 收件人只有一个可能：**正在操作本机的那一端**。被控端没有「发给谁」的选择 ——
@@ -3063,6 +3288,7 @@ void MainWindow::setupDiscovery()
 void MainWindow::setupClipboard()
 {
     clipboardSync_ = new lanrdp::ClipboardSync(this);
+    clipboardSync_->setEnabled(clipboardSyncOn_);
 
     // 拿不到 GUI 应用（纯 QCoreApplication 环境）时不装端口，同步器只发不收。
     if (auto *guiApp = qobject_cast<QGuiApplication *>(QCoreApplication::instance()))
@@ -3357,6 +3583,19 @@ void MainWindow::setReceiveAudioEnabled(bool on)
     setStatusText(on ? tr("已开启对方的声音") : tr("已关闭对方的声音"));
     log(on ? QStringLiteral("已开启接收对方的声音")
            : QStringLiteral("已关闭接收对方的声音"));
+}
+
+// 开 / 关「同步剪贴板」（文本 + 文件清单，双向）。与对话框走同一条路：
+// 改成员 → 同步器开关 → 报一句状态。关闭时清掉待发与未凑齐的批（见 ClipboardSync）。
+void MainWindow::setClipboardSyncEnabled(bool on)
+{
+    if (clipboardSyncOn_ == on)
+        return;
+    clipboardSyncOn_ = on;
+    if (clipboardSync_)
+        clipboardSync_->setEnabled(on);
+    setStatusText(on ? tr("已开启剪贴板同步") : tr("已关闭剪贴板同步"));
+    log(on ? QStringLiteral("已开启剪贴板同步") : QStringLiteral("已关闭剪贴板同步"));
 }
 
 void MainWindow::onAutoReconnectToggled(bool on)

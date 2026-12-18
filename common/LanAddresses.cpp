@@ -184,6 +184,10 @@ QList<LocalSubnet> localSubnets()
                     for (quint32 m = mask; m != 0; m <<= 1)
                         ++prefix;
                 }
+                // 掩码 0.0.0.0（PPP / 虚拟网卡 / 被改坏）算出来就是 0：/0 会匹配
+                // 一切地址，收进允许集合等于把入站来源过滤整个关掉。直接丢弃。
+                if (prefix <= 0)
+                    continue;
                 const quint32 network = maskIpv4(addr, prefix);
                 // 同一地址可能挂在多张网卡上（Windows 桥接），别重复收录。
                 bool dup = false;
@@ -224,9 +228,9 @@ bool isPeerAllowed(const QHostAddress &peer, const QList<LocalSubnet> &subnets)
     const quint32 peer4 = peer.toIPv4Address(&ok);
 
     for (const LocalSubnet &subnet : subnets) {
-        // 前缀 0（0.0.0.0/0、::/0）在语义上匹配一切，交下面按族处理即可；
-        // 这里只挡掉明显无效的值。
-        if (subnet.prefixLength < 0 || subnet.prefixLength > 128)
+        // 前缀 0（0.0.0.0/0、::/0）在语义上匹配一切 —— 那不是「一个子网」，而是
+        // 「没有来源过滤」。按无效值丢弃（宁可拒，也不把整个入站过滤静默关掉）。
+        if (subnet.prefixLength <= 0 || subnet.prefixLength > 128)
             continue;
 
         if (ok && subnet.network.protocol() == QAbstractSocket::IPv4Protocol) {

@@ -26,6 +26,9 @@ private slots:
     void sameMachineKeepsEveryAddress();
     void staleAddressDropsWhilePeerStays();
     void repeatedBeaconsDoNotReshuffle();
+    // 未鉴权的 UDP 不能让列表 / 每实例地址无限涨
+    void peerListIsBounded();
+    void addressesPerPeerAreBounded();
 };
 
 void TestDiscovery::beaconRoundTrip()
@@ -264,6 +267,86 @@ void TestDiscovery::repeatedBeaconsDoNotReshuffle()
     QVERIFY2(changed.count() == 1,
              qPrintable(QStringLiteral("相同的广播不该反复刷新列表（peersChanged 次数 %1）")
                             .arg(changed.count())));
+}
+
+// 列表上限：UDP 未鉴权，局域网里任意进程都能用合法报文往列表里塞条目。
+// 超过 kMaxPeers 之后必须丢新条目（而不是无限 append 撑爆内存 / 饿死事件循环）。
+void TestDiscovery::peerListIsBounded()
+{
+    lanrdp::Discovery viewer;
+    QVERIFY(viewer.start(0));
+    QVERIFY(viewer.listenPort() != 0);
+
+    QUdpSocket sender;
+    QVERIFY(sender.bind(QHostAddress::LocalHost, 0));
+
+    for (quint32 i = 1; i <= quint32(lanrdp::kMaxPeers) + 72; ++i) {
+        lanrdp::Beacon beacon;
+        beacon.instanceId = 500000u + i;
+        beacon.port       = 9000;
+        beacon.name       = QStringLiteral("flood-%1").arg(i);
+        sender.writeDatagram(lanrdp::encodeBeacon(beacon), QHostAddress::LocalHost,
+                             viewer.listenPort());
+    }
+
+    QTRY_COMPARE_WITH_TIMEOUT(qsizetype(viewer.peers().size()),
+                              qsizetype(lanrdp::kMaxPeers), 5000);
+
+    // 满员之后再来的新实例仍然不能涨
+    lanrdp::Beacon late;
+    late.instanceId = 9000000;
+    late.port       = 9000;
+    late.name       = QStringLiteral("late");
+    sender.writeDatagram(lanrdp::encodeBeacon(late), QHostAddress::LocalHost,
+                         viewer.listenPort());
+    QTest::qWait(150);
+    QCOMPARE(qsizetype(viewer.peers().size()), qsizetype(lanrdp::kMaxPeers));
+}
+
+// 同一实例的源地址上限：一台机器多网卡的路要全留，但不能被伪造源地址撑到无限大。
+void TestDiscovery::addressesPerPeerAreBounded()
+{
+    lanrdp::Discovery viewer;
+    QVERIFY(viewer.start(0));
+
+    lanrdp::Beacon beacon;
+    beacon.instanceId = 20261216;
+    beacon.port       = 9000;
+    beacon.name       = QStringLiteral("多地址机");
+    const QByteArray datagram = lanrdp::encodeBeacon(beacon);
+
+    QVector<QUdpSocket *> sockets;
+    for (int i = 1; i <= lanrdp::kMaxAddressesPerPeer + 4; ++i) {
+        auto *s = new QUdpSocket();
+        if (!s->bind(QHostAddress(QStringLiteral("127.0.0.%1").arg(i)), 0)) {
+            delete s;
+            break;
+        }
+        sockets.append(s);
+    }
+    if (sockets.size() < lanrdp::kMaxAddressesPerPeer + 2) {
+        qDeleteAll(sockets);
+        QSKIP("本机回环地址不足，无法模拟多条来源地址");
+    }
+
+    for (QUdpSocket *s : sockets) {
+        s->writeDatagram(datagram, QHostAddress::LocalHost, viewer.listenPort());
+    }
+
+    QTRY_COMPARE_WITH_TIMEOUT(qsizetype(viewer.peers().size()), qsizetype(1), 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(qsizetype(viewer.peers().first().addresses.size()),
+                              qsizetype(lanrdp::kMaxAddressesPerPeer), 3000);
+
+    // 上限之外的源地址：丢弃但仍是同一台机器，且不涨
+    QUdpSocket extra;
+    QVERIFY(extra.bind(QHostAddress(QStringLiteral("127.0.0.99")), 0));
+    extra.writeDatagram(datagram, QHostAddress::LocalHost, viewer.listenPort());
+    QTest::qWait(200);
+    QCOMPARE(qsizetype(viewer.peers().size()), qsizetype(1));
+    QCOMPARE(qsizetype(viewer.peers().first().addresses.size()),
+             qsizetype(lanrdp::kMaxAddressesPerPeer));
+
+    qDeleteAll(sockets);
 }
 
 QTEST_GUILESS_MAIN(TestDiscovery)

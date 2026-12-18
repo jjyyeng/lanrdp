@@ -18,6 +18,7 @@
 #include <QMenuBar>
 #include <QPalette>
 #include <QProgressBar>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSettings>
@@ -27,6 +28,7 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QToolButton>
 #include <QUdpSocket>
 
@@ -48,6 +50,7 @@
 #include "net/Session.h"
 #include "protocol/FileTransfer.h"
 #include "protocol/Frame.h"
+#include "protocol/InputEvent.h"
 #include "protocol/ScreenControl.h"
 #include "protocol/ScreenFrame.h"
 #include "viewer/EmptyState.h"
@@ -272,6 +275,17 @@ private slots:
 
     // 心跳只能单向（定时器）驱动 —— 被控端不能对收到的 Heartbeat 回帧
     void hostDoesNotEchoHeartbeat();
+
+    // 文本直送对话框（F-5）：失败不关窗、内容不丢；未就绪时入口给出明确提示
+    void textSendDialogKeepsContentOnFailure();
+    void textSendButtonExplainsWhyBeforeReady();
+    // 接收目录直达入口与接收完成强提示（F-7）
+    void openReceiveDirActionLivesInHostMenu();
+
+    // F-8：发送限速设置（下拉预设、可记住）+ 状态栏【取消】按钮
+    void settingsDialogOffersSendRateLimitPresets();
+    void remembersSendRateLimit();
+    void sendCancelButtonCancelsTransfer();
 };
 
 namespace {
@@ -605,7 +619,7 @@ void TestMainWindowUi::overlayIconButtonsAreIconOnly()
     MainWindow w(testLogPath());
 
     const char *names[] = { "maximizeButton", "tokenStatusButton",
-                            "releaseTokenButton", "sendFileButton",
+                            "releaseTokenButton", "sendFileButton", "textButton",
                             "disconnectButton", "retryButton",
                             "closeCellButton", "connectButton" };
 
@@ -1464,6 +1478,7 @@ void TestMainWindowUi::dialogsRoundTripTheirConfig()
     // 【设置…】
     lanrdp::SettingsDialog::Config sc;
     sc.autoReconnect  = false;
+    sc.clipboardSync  = false;
     sc.receiveAudio   = false;
     sc.trayResident   = true;
     sc.singleInstance = true;
@@ -1472,6 +1487,7 @@ void TestMainWindowUi::dialogsRoundTripTheirConfig()
 
     const auto sc2 = setDlg.config();
     QVERIFY2(!sc2.autoReconnect, "自动重连开关应当忠实反映入参");
+    QVERIFY2(!sc2.clipboardSync, "同步剪贴板开关应当忠实反映入参");
     QVERIFY2(!sc2.receiveAudio, "声音开关应当忠实反映入参");
     QVERIFY2(sc2.trayResident, "托盘开关应当忠实反映入参");
     QVERIFY2(sc2.singleInstance, "单实例开关应当忠实反映入参");
@@ -1540,7 +1556,7 @@ void TestMainWindowUi::settingsDialogHoldsTheGlobalSwitches()
 {
     lanrdp::SettingsDialog dlg({});
 
-    // 六项都要在。少一项的后果是「这个开关在界面上不存在」，比多一项严重得多。
+    // 七项都要在。少一项的后果是「这个开关在界面上不存在」，比多一项严重得多。
     struct Expect {
         const char *name;
         const char *what;
@@ -1548,6 +1564,7 @@ void TestMainWindowUi::settingsDialogHoldsTheGlobalSwitches()
     };
     const Expect expects[] = {
         {"autoReconnectCheck", "断线自动重连", true},
+        {"clipboardCheck", "同步剪贴板", true},
         {"audioCheck", "接收对方声音", true},
         {"trayResidentCheck", "最小化到托盘", false},
         {"singleInstanceCheck", "同时只开一个窗口", false},
@@ -1566,7 +1583,7 @@ void TestMainWindowUi::settingsDialogHoldsTheGlobalSwitches()
     // 这两条语义，不该替用户决定；而要开的人勾一次就会被记住。
     // 声音默认开 —— 默认关会变成「明明连着却听不见」这种无从解释的现象。
 
-    // 六项里只有「键鼠控制」不落盘，必须在界面上说清，否则用户会以为它也被记住了。
+    // 七项里只有「键鼠控制」不落盘，必须在界面上说清，否则用户会以为它也被记住了。
     auto *footnote = dlg.findChild<QLabel *>(QStringLiteral("formFootnote"));
     QVERIFY2(footnote, "要有一句总说明：哪些会被保存");
     QVERIFY2(footnote->text().contains(QStringLiteral("自动保存")),
@@ -1575,7 +1592,7 @@ void TestMainWindowUi::settingsDialogHoldsTheGlobalSwitches()
              "总说明要点出唯一的例外是键鼠控制");
 
     // 反证：每个开关后面**不许**再跟一行解释。复选框上的文字本身就是说明，
-    // 再补一句「断开后按 1–30 秒递增间隔重试」这类文字只会让六项变成十二行。
+    // 再补一句「断开后按 1–30 秒递增间隔重试」这类文字只会让七项变成十四行。
     const auto hints = dlg.findChildren<QLabel *>(QStringLiteral("formHint"));
     QVERIFY2(hints.isEmpty(),
              qPrintable(QStringLiteral("【设置…】里又出现了逐项说明：%1")
@@ -2493,6 +2510,12 @@ void TestMainWindowUi::sendFileCliShutdownDeliversLargeFile()
     QVERIFY(recvStatus);
     QVERIFY2(recvStatus->text().contains(QStringLiteral("cli.bin")),
              qPrintable(recvStatus->text()));
+    // F-7 强提示：除了文件名，还要把**落盘目录**摊出来（「已保存到 …」），
+    // 否则用户还是得去目录里按时间翻。
+    QVERIFY2(recvStatus->text().contains(QStringLiteral("已保存到")),
+             qPrintable(recvStatus->text()));
+    QVERIFY2(recvStatus->text().contains(QFileInfo(receivedPath.at(0)).absolutePath()),
+             qPrintable(recvStatus->text()));
 
     // 收尾要真的走完（对端读到 EOF 会关掉它那一侧）
     QTRY_COMPARE_WITH_TIMEOUT(closed.count(), 1, 30000);
@@ -2511,16 +2534,20 @@ void TestMainWindowUi::autoReconnectDefaultsOn()
     MainWindow w(testLogPath());
     QVERIFY2(w.autoReconnectEnabled(), "按设计默认开启");
     QVERIFY2(w.receiveAudioEnabled(), "声音按设计默认开启");
+    QVERIFY2(w.clipboardSyncEnabled(), "剪贴板同步按设计默认开启");
 
     lanrdp::SettingsDialog::Config cfg;
     cfg.autoReconnect = w.autoReconnectEnabled();
+    cfg.clipboardSync = w.clipboardSyncEnabled();
     cfg.receiveAudio  = w.receiveAudioEnabled();
     lanrdp::SettingsDialog dlg(cfg);
 
     auto *reconnect = dlg.findChild<QAbstractButton *>(QStringLiteral("autoReconnectCheck"));
+    auto *clipboard = dlg.findChild<QAbstractButton *>(QStringLiteral("clipboardCheck"));
     auto *audio     = dlg.findChild<QAbstractButton *>(QStringLiteral("audioCheck"));
-    QVERIFY(reconnect && audio);
+    QVERIFY(reconnect && clipboard && audio);
     QVERIFY2(reconnect->isChecked(), "对话框初值应当反映当前状态");
+    QVERIFY2(clipboard->isChecked(), "对话框初值应当反映当前状态");
     QVERIFY2(audio->isChecked(), "对话框初值应当反映当前状态");
 }
 
@@ -2542,6 +2569,7 @@ void TestMainWindowUi::remembersBehaviorSwitches()
         // 走的是和用户点【确定】完全相同的路径（openSettingsDialog 最后一步）
         lanrdp::SettingsDialog::Config picked;
         picked.autoReconnect  = false;
+        picked.clipboardSync  = false;
         picked.receiveAudio   = false;
         picked.trayResident   = true;
         picked.singleInstance = true;
@@ -2550,6 +2578,7 @@ void TestMainWindowUi::remembersBehaviorSwitches()
 
         // 当场生效，不是等重启
         QVERIFY2(!w.autoReconnectEnabled(), "自动重连关了应当立刻不重连");
+        QVERIFY2(!w.clipboardSyncEnabled(), "剪贴板同步关了应当立刻生效");
         QVERIFY2(!w.receiveAudioEnabled(), "声音关了应当立刻静音");
         QVERIFY2(w.trayResidentEnabled() && w.singleInstanceEnabled(), "两项应当当场打开");
     }
@@ -2565,6 +2594,7 @@ void TestMainWindowUi::remembersBehaviorSwitches()
         QVERIFY2(w.singleInstanceEnabled(), "「同时只开一个窗口」应当被记住");
         QVERIFY2(!w.autoReconnectEnabled(),
                  "自动重连的「关」也应当被记住（不能因为 false 就当没存过）");
+        QVERIFY2(!w.clipboardSyncEnabled(), "同步剪贴板的「关」也应当被记住");
         QVERIFY2(!w.receiveAudioEnabled(), "声音的「关」应当被记住");
 
         QVERIFY2(lanrdp::SingleInstanceGuard::notifyRunning(lanrdp::singleInstanceKey()),
@@ -2873,11 +2903,16 @@ void TestMainWindowUi::lockedInputDoesNotFloodTokenRequests()
     auto *hostLog = host.logPort();   // 判据改读日志端口（UI 已无日志区）
     host.clearLog();
 
-    // 模拟「用户按住按键 / 猛点鼠标」：连发 200 条输入
+    // 模拟「用户按住按键 / 猛点鼠标」：连发 200 条输入。
+    // 客户端被拒后有 300 ms 冷却，连发这一波里最多只会触发第一次申请；
+    // 等冷却过去再补一次按键，确保「确实发生过拒绝」（否则下面的断言会空过）。
     for (int i = 0; i < 200; ++i) {
         client.sendMouseButton(0, i % 2 == 0);
     }
-    QTest::qWait(500);
+    QTest::qWait(350);
+    client.sendMouseButton(0, true);
+    client.sendMouseButton(0, false);
+    QTest::qWait(150);
 
     int denyCount = 0;
     for (const QString &line : hostLog->lines()) {
@@ -2920,8 +2955,9 @@ void TestMainWindowUi::modeActionSwitchesOverlayBar()
     QVERIFY(QTest::qWaitForWindowExposed(&w));
 
     auto *sendFile = barButton(w, "sendFileButton");
+    auto *sendText = barButton(w, "textButton");
     auto *renderer = w.screenRenderer();
-    QVERIFY(sendFile && renderer);
+    QVERIFY(sendFile && sendText && renderer);
 
     QVERIFY2(!w.isHosting(), "启动时不应在监听");
     // 引导已经从「画面里的一行字」搬到空态层（两个真入口）。断言的**意图**不变：
@@ -2937,6 +2973,7 @@ void TestMainWindowUi::modeActionSwitchesOverlayBar()
     w.startConnect(QStringLiteral("127.0.0.1"), pickDeadPort(), QStringLiteral("secret"));
     QVERIFY2(!empty->isVisible(), "有连接对象的格不该显示空态层");
     QVERIFY2(shown(sendFile), "连接后应当显示【发送文件…】");
+    QVERIFY2(shown(sendText), "连接后应当显示【发送文字】");
     QVERIFY2(renderer->idleText().contains(QStringLiteral("等待远程画面")),
              "连接格的空态文案应当是「等待远程画面」");
 }
@@ -3752,6 +3789,7 @@ void TestMainWindowUi::disconnectedCellOnlyOffersTheWayOut()
     QTRY_VERIFY(shown(v->closeCellButton()));
 
     QVERIFY2(!shown(v->sendFileButton()), "断线格不该还摆着【发送文件】");
+    QVERIFY2(!shown(v->textButton()), "断线格不该还摆着【发送文字】");
     QVERIFY2(!shown(v->releaseTokenButton()), "断线格不该还摆着【让出操作权】");
     QVERIFY2(!shown(v->disconnectButton()), "断线格不该还摆着【断开】");
 
@@ -4238,6 +4276,217 @@ void TestMainWindowUi::windowTitleReportsWhetherSomebodyIsWatching()
     // 停止监听 ⇒ 立刻回到基准文案，不留「正在被控制」的残影
     w.stopHost();
     QTRY_COMPARE(w.windowTitle(), lanrdp::baseWindowTitle());
+}
+
+// 文本直送对话框：内容为空 / 超长 / 发送失败都必须**留在框里**并显示原因，
+// 只有真的发出去才 accept —— 用户刚打的一段字不能因为一次可重试的失败丢掉。
+void TestMainWindowUi::textSendDialogKeepsContentOnFailure()
+{
+    int     calls = 0;
+    QString lastSent;
+    QString failure;
+    lanrdp::TextSendDialog dlg([&](const QString &text) -> QString {
+        ++calls;
+        lastSent = text;
+        return failure;
+    });
+    dlg.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&dlg));
+
+    auto *edit = dlg.findChild<QPlainTextEdit *>(QStringLiteral("textSendEdit"));
+    auto *err  = dlg.findChild<QLabel *>(QStringLiteral("textSendErrorHint"));
+    auto *box  = dlg.findChild<QDialogButtonBox *>();
+    QVERIFY2(edit && err && box, "对话框里应当有输入框、错误提示与按钮组");
+    QPushButton *ok = box->button(QDialogButtonBox::Ok);
+    QVERIFY(ok);
+    QVERIFY2(err->isHidden(), "平时错误提示不该占位");
+
+    // ① 空内容：不关窗、不发、提示「请先输入」，回调一次都不该被调
+    ok->click();
+    QVERIFY2(dlg.isVisible(), "空内容不该关窗");
+    QVERIFY2(!err->isHidden(), "空内容应当显示错误提示");
+    QVERIFY2(err->text().contains(QStringLiteral("请先输入")), qPrintable(err->text()));
+    QCOMPARE(calls, 0);
+
+    // ② 输入超长：本地就挡下，不调用发送回调
+    edit->setPlainText(QString(lanrdp::kMaxInputTextUnits + 1, QLatin1Char('a')));
+    QVERIFY2(err->isHidden(), "开始改字后上一轮的提示应当收起来");
+    ok->click();
+    QVERIFY(dlg.isVisible());
+    QVERIFY2(err->text().contains(QStringLiteral("最多")), qPrintable(err->text()));
+    QCOMPARE(calls, 0);
+
+    // ③ 发送失败（例如还没拿到操作权）：不关窗、内容原样保留、原因回显
+    failure = QStringLiteral("正在申请操作权，请稍候再点一次【发送】。");
+    edit->setPlainText(QStringLiteral("你好，世界"));
+    ok->click();
+    QVERIFY2(dlg.isVisible(), "发送失败不该关窗");
+    QCOMPARE(calls, 1);
+    QCOMPARE(lastSent, QStringLiteral("你好，世界"));
+    QCOMPARE(dlg.text(), QStringLiteral("你好，世界"));
+    QVERIFY2(err->text() == failure, qPrintable(err->text()));
+
+    // ④ 发送成功：关窗，内容仍是原文
+    failure.clear();
+    ok->click();
+    QCOMPARE(calls, 2);
+    QCOMPARE(lastSent, QStringLiteral("你好，世界"));
+    QCOMPARE(dlg.result(), int(QDialog::Accepted));
+    QVERIFY(!dlg.isVisible());
+    QCOMPARE(dlg.text(), QStringLiteral("你好，世界"));
+}
+
+// 还没连上对方时点【发送文字】：不该弹出一个注定失败的框，状态栏要直接说清原因。
+void TestMainWindowUi::textSendButtonExplainsWhyBeforeReady()
+{
+    MainWindow w(testLogPath());
+    w.startConnect(QStringLiteral("127.0.0.1"), pickDeadPort(), QStringLiteral("secret"));
+    QVERIFY2(w.clientSessionActive(), "连不上也应算「控制会话活动中」");
+
+    auto *btn = w.findChild<QToolButton *>(QStringLiteral("textButton"));
+    QVERIFY2(btn, "条上应当有 textButton");
+    btn->click();
+
+    auto *status = w.findChild<QLabel *>(QStringLiteral("statusLabel"));
+    QVERIFY(status);
+    QVERIFY2(status->text().contains(QStringLiteral("还没有连上对方")),
+             qPrintable(status->text()));
+}
+
+// 【被控】菜单里的「打开接收目录」：入口要在、文案要对，且目录不可用时要
+// 在状态栏说清（不能点了没反应）。
+void TestMainWindowUi::openReceiveDirActionLivesInHostMenu()
+{
+    MainWindow w(testLogPath());
+
+    auto *act = w.findChild<QAction *>(QStringLiteral("actionOpenReceiveDir"));
+    QVERIFY2(act, "【被控】菜单里应当有打开接收目录入口 actionOpenReceiveDir");
+    QCOMPARE(act->text(), QStringLiteral("打开接收目录"));
+    QVERIFY2(!act->statusTip().isEmpty(), "菜单项应当有状态栏说明");
+
+    // 接收目录指向一个**普通文件**：mkpath 必然失败 ⇒ 走「不可用」分支，
+    // 既验证了触发路径，又不会真的在测试机上弹出资源管理器。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString notADir = writeFileInto(dir.path(), QStringLiteral("occupied.txt"),
+                                          QByteArrayLiteral("x"));
+    QVERIFY(!notADir.isEmpty());
+    w.setReceiveDir(notADir);
+    QCOMPARE(w.receiveDir(), notADir);
+
+    act->trigger();
+    auto *status = w.findChild<QLabel *>(QStringLiteral("statusLabel"));
+    QVERIFY(status);
+    QVERIFY2(status->text().contains(QStringLiteral("接收目录不可用")),
+             qPrintable(status->text()));
+}
+
+// F-8：【设置…】里的「发送限速」下拉：预设齐全、默认不限、取值能往返；
+// 手改 ini 成非预设值也要按原值显示并读回（不能被悄悄改回「不限」）。
+void TestMainWindowUi::settingsDialogOffersSendRateLimitPresets()
+{
+    lanrdp::SettingsDialog dlg({});
+    auto *combo = dlg.findChild<QComboBox *>(QStringLiteral("sendRateLimitCombo"));
+    QVERIFY2(combo, "【设置…】应当有发送限速下拉（objectName=sendRateLimitCombo）");
+    QCOMPARE(combo->count(), 6);   // 不限 + 5 档预设
+    QCOMPARE(combo->currentText(), QStringLiteral("不限"));
+    QCOMPARE(dlg.config().sendRateLimit, quint64(0));
+
+    const int idx = combo->findData(QVariant::fromValue<qulonglong>(quint64(1024 * 1024)));
+    QVERIFY2(idx >= 0, "应当有 1 MB/s 档");
+    combo->setCurrentIndex(idx);
+    QCOMPARE(dlg.config().sendRateLimit, quint64(1024 * 1024));
+
+    lanrdp::SettingsDialog::Config custom;
+    custom.sendRateLimit = 600 * 1024;
+    lanrdp::SettingsDialog customDlg(custom);
+    QCOMPARE(customDlg.config().sendRateLimit, quint64(600 * 1024));
+}
+
+// F-8：限速跨会话记住（当场生效 + 重启还在）。
+void TestMainWindowUi::remembersSendRateLimit()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString ini = QDir(dir.path()).absoluteFilePath(QStringLiteral("session.ini"));
+
+    {
+        MainWindow w(testLogPath(), ini);
+        QCOMPARE(w.sendRateLimitBytesPerSecond(), quint64(0));
+
+        lanrdp::SettingsDialog::Config picked;
+        picked.sendRateLimit = 512 * 1024;
+        w.applySettings(picked);
+        QCOMPARE(w.sendRateLimitBytesPerSecond(), quint64(512 * 1024));
+    }
+    {
+        MainWindow w(testLogPath(), ini);
+        QCOMPARE(w.sendRateLimitBytesPerSecond(), quint64(512 * 1024));
+    }
+}
+
+// F-8：发送中状态栏出现【取消】；点了之后发送侧报「已取消发送文件」，
+// 接收侧报「对方取消了文件发送」并清掉半截文件（靠 FILE_CANCEL，不等超时）。
+void TestMainWindowUi::sendCancelButtonCancelsTransfer()
+{
+    QTemporaryDir sendDir;
+    QTemporaryDir recvDir;
+    QVERIFY(sendDir.isValid() && recvDir.isValid());
+
+    MainWindow host(testLogPath());
+    quint16    hostPort = 0;
+    QObject::connect(&host, &MainWindow::listening, &host,
+                     [&hostPort](quint16 p) { hostPort = p; });
+    host.setReceiveDir(recvDir.path());
+    host.startHost(0, QStringLiteral("secret"));
+    QTRY_VERIFY(hostPort != 0);
+
+    QVector<bool> receivedOk;
+    QObject::connect(&host, &MainWindow::fileReceived, &host,
+                     [&receivedOk](bool ok, const QString &, const QString &) {
+                         receivedOk.append(ok);
+                     });
+
+    MainWindow client(testLogPath());
+    lanrdp::SettingsDialog::Config cfg;
+    cfg.sendRateLimit = 128 * 1024;   // 限速：不取消的话 2 MiB 要十几秒
+    client.applySettings(cfg);
+    client.startConnect(QStringLiteral("127.0.0.1"), hostPort, QStringLiteral("secret"));
+    QTRY_VERIFY(client.clientReady());
+
+    auto *cancel = client.findChild<QPushButton *>(QStringLiteral("sendCancelButton"));
+    QVERIFY2(cancel, "状态栏应当有发送取消按钮 sendCancelButton");
+    QCOMPARE(cancel->text(), QStringLiteral("取消"));
+    QVERIFY2(cancel->isHidden(), "没在发送时【取消】不该占位");
+
+    const QByteArray content = makeBytes(2 * 1024 * 1024 + 7);
+    const QString    path    = writeFileInto(sendDir.path(), QStringLiteral("slow.bin"), content);
+    QVERIFY(!path.isEmpty());
+
+    QSignalSpy sent(&client, &MainWindow::fileSent);
+    QVERIFY(client.sendFile(path));
+    QTRY_VERIFY_WITH_TIMEOUT(!cancel->isHidden(), 5000);
+
+    // 等对端确实开始落盘（出现半截文件）再取消
+    QTRY_VERIFY_WITH_TIMEOUT(!QDir(recvDir.path()).entryList(QDir::Files).isEmpty(), 5000);
+
+    cancel->click();
+    QTRY_COMPARE_WITH_TIMEOUT(sent.count(), 1, 5000);
+    QVERIFY2(!sent.at(0).at(0).toBool(), "取消不能报发送成功");
+    QVERIFY2(cancel->isHidden(), "发送结束后【取消】应当收起");
+
+    auto *clientStatus = client.findChild<QLabel *>(QStringLiteral("statusLabel"));
+    QVERIFY(clientStatus);
+    QVERIFY2(clientStatus->text().contains(QStringLiteral("已取消发送文件")),
+             qPrintable(clientStatus->text()));
+
+    QTRY_COMPARE_WITH_TIMEOUT(receivedOk.size(), 1, 5000);
+    QVERIFY2(!receivedOk.at(0), "取消后接收侧不能报成功");
+    auto *hostStatus = host.findChild<QLabel *>(QStringLiteral("statusLabel"));
+    QVERIFY(hostStatus);
+    QTRY_VERIFY_WITH_TIMEOUT(hostStatus->text().contains(QStringLiteral("对方取消了文件发送")),
+                             5000);
+    QTRY_COMPARE_WITH_TIMEOUT(QDir(recvDir.path()).entryList(QDir::Files).size(), 0, 5000);
 }
 
 QTEST_MAIN(TestMainWindowUi)

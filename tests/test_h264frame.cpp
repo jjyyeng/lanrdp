@@ -18,6 +18,8 @@ private slots:
     void keyframeFlagIsCarriedInBothDirections();
     void decodeRejectsBogusPayload();
     void encodeRejectsInvalidInput();
+    void acceptsSizesWithinPixelBudget();
+    void rejectsSizesOverPixelBudget();
 };
 
 namespace {
@@ -112,6 +114,61 @@ void TestH264Frame::encodeRejectsInvalidInput()
     lanrdp::H264Frame noSize;
     noSize.bitstream = makeKeyframeBitstream();
     QVERIFY(lanrdp::encodeH264Frame(noSize).isEmpty());
+}
+
+void TestH264Frame::acceptsSizesWithinPixelBudget()
+{
+    // 8K 档仍在预算内：DCI 8K 8192×4320、UHD 8K 7680×4320、4K 3840×2160
+    struct Size {
+        quint32 w;
+        quint32 h;
+    };
+    const Size ok[] = {{8192, 4320}, {7680, 4320}, {3840, 2160}, {1080, 1920}};
+    for (const Size &s : ok) {
+        lanrdp::H264Frame f{s.w, s.h, true, makeKeyframeBitstream()};
+        const QByteArray payload = lanrdp::encodeH264Frame(f);
+        QVERIFY2(!payload.isEmpty(),
+                 qPrintable(QStringLiteral("预算内尺寸被 encode 拒绝：%1x%2").arg(s.w).arg(s.h)));
+        const auto decoded = lanrdp::decodeH264Frame(payload);
+        QVERIFY(decoded.has_value());
+        QCOMPARE(decoded->width, s.w);
+        QCOMPARE(decoded->height, s.h);
+    }
+}
+
+void TestH264Frame::rejectsSizesOverPixelBudget()
+{
+    // 8192×8192 = 67M 像素：逐边都没超 8192，只有像素预算能拦住
+    lanrdp::H264Frame square{8192, 8192, true, makeKeyframeBitstream()};
+    QVERIFY2(lanrdp::encodeH264Frame(square).isEmpty(),
+             "8192×8192 超出 8K 档像素预算，encode 必须拒绝");
+
+    QVERIFY(lanrdp::isValidH264Size(8192, 4320));
+    QVERIFY(!lanrdp::isValidH264Size(8192, 4321));
+    QVERIFY(!lanrdp::isValidH264Size(0, 1080));
+    QVERIFY(!lanrdp::isValidH264Size(1080, 0));
+    QVERIFY(!lanrdp::isValidH264Size(8193, 16));
+    QVERIFY(!lanrdp::isValidH264Size(16, 8193));
+
+    // 绕过 encode 直接拼一个声明 8192×8192 的载荷：decode 侧同样必须拒
+    auto putU32 = [](QByteArray &out, quint32 v) {
+        for (int i = 0; i < 4; ++i)
+            out.append(static_cast<char>((v >> (8 * i)) & 0xFFu));
+    };
+    QByteArray payload;
+    putU32(payload, 8192);
+    putU32(payload, 8192);
+    payload.append(static_cast<char>(1));
+    payload.append(makeKeyframeBitstream());
+    QVERIFY(!lanrdp::decodeH264Frame(payload).has_value());
+
+    // 边界值：8192×4321 的非法头也要拒
+    QByteArray over = payload;
+    over[4] = static_cast<char>(0xE1);
+    over[5] = static_cast<char>(0x10);
+    over[6] = 0;
+    over[7] = 0;   // height = 4321 = 0x10E1
+    QVERIFY(!lanrdp::decodeH264Frame(over).has_value());
 }
 
 QTEST_GUILESS_MAIN(TestH264Frame)

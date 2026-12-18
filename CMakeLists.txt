@@ -35,6 +35,7 @@ add_library(lanrdp_core STATIC
     protocol/Clipboard.cpp
     protocol/AudioChunk.cpp
     protocol/ScreenControl.cpp
+    protocol/Cursor.cpp
     net/Session.cpp
     net/Auth.cpp
     # Phase 22（②⑭）：按来源 IP 分桶的登录失败退避（注入时钟的纯逻辑类）。
@@ -252,6 +253,13 @@ lanrdp_add_test(test_frame
     LABELS "unit"
 )
 
+# 协议解析鲁棒性（固定种子随机字节 + 合法样本变异）：解析器/解码器不得崩溃，
+# 且「接受」的输入必须满足各自边界契约。纯逻辑、无外部依赖。
+lanrdp_add_test(test_protocol_fuzz
+    SOURCES tests/test_protocol_fuzz.cpp
+    LABELS "unit"
+)
+
 lanrdp_add_test(test_session
     SOURCES tests/test_session.cpp
     LABELS "net"
@@ -325,6 +333,13 @@ lanrdp_add_test(test_rendererdrop
     SOURCES tests/test_rendererdrop.cpp ${LANRDP_RENDERER_SOURCES}
     LIBS Qt6::Widgets
     LABELS "ui"
+)
+
+# 远端光标（协议 v8）：两帧编解码 + DXGI 指针形状解码 + 控制端还原 / 渲染叠层
+lanrdp_add_test(test_cursor
+    SOURCES tests/test_cursor.cpp ${LANRDP_RENDERER_SOURCES}
+    LIBS Qt6::Widgets
+    LABELS "ui;unit"
 )
 
 lanrdp_add_test(test_h264frame

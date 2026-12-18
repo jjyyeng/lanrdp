@@ -27,6 +27,8 @@ namespace {
 constexpr int kIdleCheckIntervalMs = 5000;
 // 统计推给 UI 的周期。GUI 不能按需来读（跨线程），只能由本线程主动送。
 constexpr int kStatsIntervalMs = 1000;
+// 输入被限流的日志最短间隔（持续过密时每 5 s 汇总一行）。
+constexpr int kInputThrottleLogIntervalMs = 5000;
 
 // 「ip:port」形式的对端标识（日志与列表都用它）。
 QString peerName(const Session *s)
@@ -320,6 +322,63 @@ void HostController::releaseStuckInput(const QString &reason)
                            .arg(reason, detail));
 }
 
+void HostController::setInputRateLimit(int perSecond, int burst)
+{
+    Q_ASSERT(QThread::currentThread() == thread());
+    inputRatePerSec_     = qMax(1, perSecond);
+    inputBurst_          = qMax(1, burst);
+    inputTokens_         = double(inputBurst_);
+    inputTokenRefillAtNs_ = 0;
+    inputTokenClock_.invalidate();
+}
+
+void HostController::setTokenRejectLogIntervalMs(int ms)
+{
+    Q_ASSERT(QThread::currentThread() == thread());
+    rejectLogIntervalMs_ = qMax(0, ms);
+}
+
+bool HostController::takeInputToken()
+{
+    if (!inputTokenClock_.isValid()) {
+        inputTokenClock_.start();
+        inputTokenRefillAtNs_ = 0;
+        inputTokens_          = double(inputBurst_);
+    } else {
+        const qint64 nowNs = inputTokenClock_.nsecsElapsed();
+        const qint64 deltaNs = qMax<qint64>(0, nowNs - inputTokenRefillAtNs_);
+        inputTokenRefillAtNs_ = nowNs;
+        inputTokens_ = qMin(double(inputBurst_),
+                            inputTokens_ + double(deltaNs) * double(inputRatePerSec_) / 1e9);
+    }
+    if (inputTokens_ >= 1.0) {
+        inputTokens_ -= 1.0;
+        return true;
+    }
+    return false;
+}
+
+void HostController::logTokenReject(Session *session, const QString &reason)
+{
+    if (!rejectLogClock_.isValid())
+        rejectLogClock_.start();
+    const qint64 nowMs = rejectLogClock_.elapsed();
+
+    RejectLogState &st = rejectLogState_[session];
+    if (rejectLogIntervalMs_ > 0 && st.lastMs >= 0
+        && (nowMs - st.lastMs) < rejectLogIntervalMs_) {
+        ++st.suppressed;
+        return;
+    }
+
+    QString line = QStringLiteral("操作权请求被拒（%1）：%2").arg(reason, peerName(session));
+    if (st.suppressed > 0)
+        line += QStringLiteral("（另有 %1 次未记）").arg(st.suppressed);
+    emit logLine(line);
+    st.lastMs     = nowMs;
+    st.suppressed = 0;
+}
+
 void HostController::stop()
 {
     // 先补掉悬空的按下：停监听之后，对端就算想送「抬起」也没路了。
@@ -345,6 +404,7 @@ void HostController::stop()
     }
     // 全部会话都要走了：身份表整体清空（被控端是唯一使用 tokenGate_ 的角色）。
     tokenIds_.clear();
+    rejectLogState_.clear();
 
     // 停止监听一并解锁，否则会留下「一个控制端都看不见、输入却被锁着」的死状态。
     tokenGate_.unlock();
@@ -453,8 +513,10 @@ void HostController::handleRejected(Session *session)
 {
     // 被拒的会话也会走「创建 -> 销毁」这一遭：顺手清掉它的身份记录，
     // 免得地址被下一个会话复用时查到这条陈旧映射。
-    if (session)
+    if (session) {
         tokenIds_.erase(session);
+        rejectLogState_.erase(session);
+    }
 
     const int count = host_ ? host_->sessions().size() : 0;
     const int max   = host_ ? host_->maxClients() : 0;
@@ -479,8 +541,10 @@ void HostController::handleDisconnected(Session *session)
         emit logLine(QStringLiteral("操作权持有者断开，操作权已释放"));
     }
     // 身份表也必须同步清掉：留着的话，新会话若落在同一地址会查到旧 id。
-    if (session)
+    if (session) {
         tokenIds_.erase(session);
+        rejectLogState_.erase(session);
+    }
     notifyUi();
 
     // 半截文件不能留：对端可能正好传到一半掉线。
@@ -529,17 +593,16 @@ void HostController::handleSessionFrame(Session *session, const Frame &frame)
 
         if (granted) {
             session->sendFrame(static_cast<std::uint8_t>(FrameType::TokenGrant));
+            rejectLogState_.erase(session);
             emit logLine(QStringLiteral("已授予操作权：%1").arg(peerName(session)));
         } else {
             // 拒绝时**回一帧 TokenRelease** 当作「明确答复」。
             // 光拒绝不回答的话，控制端那头分不清「在途」还是「被拒」，
-            // 只能一遍遍重问 —— 实测一次按键能刷出两万多行拒绝日志。
+            // 只能一遍遍重问 —— 拒绝日志按会话限频，防止一次按键刷爆日志。
             session->sendFrame(static_cast<std::uint8_t>(FrameType::TokenRelease));
-            if (tokenGate_.isLocked())
-                emit logLine(QStringLiteral("操作权请求被拒（已锁定）：%1").arg(peerName(session)));
-            else
-                emit logLine(
-                    QStringLiteral("操作权请求被拒（已有其他控制端持有）：%1").arg(peerName(session)));
+            logTokenReject(session, tokenGate_.isLocked()
+                                        ? QStringLiteral("已锁定")
+                                        : QStringLiteral("已有其他控制端持有"));
         }
         notifyUi();
         return;
@@ -578,6 +641,31 @@ void HostController::handleSessionFrame(Session *session, const Frame &frame)
     if (fileReceiver_ && tokenGate_.holds(tokenOf(session)) && fileReceiver_->onFrame(session, frame))
         return;
 
+    // 文本直送（协议 v7）：与键盘输入同级受令牌门控 —— 注入的是字符，
+    // 同样是在对方机器上「打字」。不走注入节流：一帧文字只提交一次，
+    // 且内容是用户明确发送的一段文本（不是高频键鼠流）。
+    if (frame.type == static_cast<std::uint8_t>(FrameType::InputText)) {
+        if (!tokenGate_.allowInput(tokenOf(session)))
+            return;
+        const auto text = decodeInputText(frame.payload);
+        if (!text)
+            return;   // 坏载荷静默丢弃（与选屏 / 音频同规矩）
+
+        tokenGate_.touch(tokenOf(session));
+        const bool ok = lanrdp::injectText(*text);
+        if (ok) {
+            ++injectedCount_;
+        } else {
+            ++injectFailedCount_;
+            if (injectFailedCount_ == 1) {
+                // 常见原因：焦点在管理员权限窗口，普通权限进程注入被 UIPI 拦下。
+                emit logLine(
+                    QStringLiteral("输入注入被系统拒绝（目标窗口权限更高？以管理员身份运行可解决）"));
+            }
+        }
+        return;
+    }
+
     if (frame.type != static_cast<std::uint8_t>(FrameType::InputEvent))
         return;
 
@@ -594,6 +682,22 @@ void HostController::handleSessionFrame(Session *session, const Frame &frame)
     // 鼠标停在画面区轻微抖动就会不断续期，5 分钟永远到不了。
     if (input->kind != InputKind::MouseMove)
         tokenGate_.touch(tokenOf(session));
+
+    // 注入节流：非释放类事件走令牌桶，桶空就丢。「抬起」永不受限 ——
+    // 丢了抬起会让对端那个键一直按着不放。
+    if (!isReleaseEvent(*input) && !takeInputToken()) {
+        ++inputThrottledCount_;
+        ++inputThrottleDroppedSinceLog_;
+        if (!inputThrottleLogClock_.isValid()
+            || inputThrottleLogClock_.elapsed() >= kInputThrottleLogIntervalMs) {
+            emit logLine(QStringLiteral("输入事件过密：已限流丢弃 %1 次（上限 %2 次/秒）")
+                             .arg(inputThrottleDroppedSinceLog_)
+                             .arg(inputRatePerSec_));
+            inputThrottleDroppedSinceLog_ = 0;
+            inputThrottleLogClock_.start();
+        }
+        return;
+    }
 
     const bool ok = lanrdp::injectEvent(*input, targetMonitorRect(), virtualDesktopRect());
 
@@ -680,12 +784,39 @@ bool HostController::startSendToHolder(const QStringList &paths, bool clipboardB
         connect(senderToHolder_, &FileSendQueue::finished, this,
                 &HostController::fileSendFinished);
         connect(senderToHolder_, &FileSendQueue::logMessage, this, &HostController::logLine);
+        connect(senderToHolder_, &FileSendQueue::skippedEmptyFiles, this,
+                [this](int count, bool anyLeft) {
+                    const QString text =
+                        anyLeft ? tr("已跳过 %1 个空文件（0 字节无法传输）").arg(count)
+                                : tr("没有可发送的文件：选中的都是空文件（已跳过 %1 个）").arg(count);
+                    emit logLine(text);
+                    emit statusText(text);
+                });
     }
 
     // 换人持有 ⇒ 上一批立刻中止（`setSession` 内部 abort），不让它继续发给新人。
     senderToHolder_->setSession(holder);
+    senderToHolder_->setRateLimitBytesPerSecond(sendRateBytesPerSec_);
     return clipboardBatch ? senderToHolder_->enqueueClipboardBatch(paths)
                           : senderToHolder_->enqueue(paths);
+}
+
+void HostController::cancelSendToHolder()
+{
+    Q_ASSERT_X(thread() == QThread::currentThread(), "HostController::cancelSendToHolder",
+               "must run on the controller's own thread (GUI must go through postToHost)");
+    if (senderToHolder_)
+        senderToHolder_->cancel();
+}
+
+void HostController::setSendRateLimitBytesPerSecond(quint64 bytesPerSec)
+{
+    Q_ASSERT_X(thread() == QThread::currentThread(),
+               "HostController::setSendRateLimitBytesPerSecond",
+               "must run on the controller's own thread (GUI must go through postToHost)");
+    sendRateBytesPerSec_ = bytesPerSec;
+    if (senderToHolder_)
+        senderToHolder_->setRateLimitBytesPerSecond(bytesPerSec);
 }
 
 bool HostController::sendClipboardFilesToHolder(const QStringList &paths)

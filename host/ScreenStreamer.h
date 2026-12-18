@@ -183,6 +183,11 @@ public:
     // 抓屏源描述（内置 DXGI 抓屏初始化成功后才有效）
     QString sourceInfo() const;
 
+    // ---- 远端光标（协议 v8）----
+    // 测试 / 外部注入光标来源（返回 false = 本拍没有状态）。空 = 读内置抓屏器。
+    using CursorSource = std::function<bool(CursorSnapshot *)>;
+    void setCursorSource(CursorSource source);
+
     // 被抓显示器在屏幕坐标系中的矩形；尚未抓到首帧时返回空矩形。
     // 注入端用它把控制端的归一化坐标还原到正确的显示器上。
     QRect capturedRect() const;
@@ -269,6 +274,23 @@ private:
 
     // 一拍收尾：攒够 kProfileSamples 就汇总一行并发 perfSample()。
     void profileTickSnapshot();
+
+    // ---- 远端光标（协议 v8）----
+    // 抓帧成功后拉一次光标状态：位置 / 可见性变了发 CURSOR_POS，形状版本变了发 CURSOR_SHAPE。
+    void pollCursor();
+    // 给刚接入的目标补发当前光标状态（桌面静止没有新帧时也立刻能看到指针）。
+    void syncCursorToNewTargets();
+    // 清空「已广播」的跟踪状态。hideRemote=true 时先向旧观众发一帧「不可见」。
+    void resetCursorState(bool hideRemote);
+
+    std::function<bool(CursorSnapshot *)> cursorSource_;
+    bool        cursorPosKnown_ = false;   // 已向观众广播过有效位置
+    bool        cursorVisible_  = false;
+    quint16     cursorNx_       = 0;
+    quint16     cursorNy_       = 0;
+    quint32     cursorShapeRev_ = 0;       // 已广播的形状版本（0 = 尚无）
+    QByteArray  cursorShapeCache_;         // 最近广播的形状载荷（新目标补发用）
+    QSet<Session *> cursorNeedsSync_;      // 接入后还没收到当前光标的新目标
 
     QTimer            *timer_      = nullptr;
     ScreenCapturer    *capturer_   = nullptr;  // 惰性创建（首次真正需要时）

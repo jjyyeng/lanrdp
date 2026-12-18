@@ -18,6 +18,17 @@ constexpr int kH264FrameHeaderSize = 9;
 // 单帧允许的最大边长；超出即视为伪造载荷，避免被骗出巨额分配。
 constexpr quint32 kH264MaxDimension = 8192;
 
+// 单帧允许的最大像素数（覆盖到 8K 横屏 8192×4320）。
+//
+// 只看逐边上限挡不住 8192×8192（约 67M 像素）这类方形声明：一个极小的码流
+// 就能让解码端按它分配上百 MiB 的输出缓冲，多路并发即数百 MiB。像素预算把
+// 上限钉在 8K 档（约 35.4M 像素）。
+constexpr quint64 kH264MaxPixels = 8192ull * 4320ull;
+
+// 宽高是否合法：正数、逐边不超 kH264MaxDimension、总像素不超 kH264MaxPixels。
+// 编解码两侧与解码器（含 MFT 回报的真实输出尺寸）共用，避免各写一份早晚漂移。
+bool isValidH264Size(quint32 width, quint32 height);
+
 struct H264Frame
 {
     quint32    width     = 0;

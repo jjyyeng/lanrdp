@@ -27,6 +27,8 @@ private slots:
     void payloadSplitAcrossManyReadyReads();
     // 一次 readyRead 内大量小帧必须全部派发且不丢帧
     void manySmallFramesInOneWriteAllDispatched();
+    // 入站载荷上限：刚好等于上限能收，+1 按流损坏断开
+    void incomingPayloadLimitHonorsBoundary();
 };
 
 void TestSession::loopbackDeliversOneFrame()
@@ -352,6 +354,47 @@ void TestSession::manySmallFramesInOneWriteAllDispatched()
     QVERIFY(client.waitForBytesWritten(3000));
 
     QTRY_COMPARE(received.size(), kCount);
+}
+
+void TestSession::incomingPayloadLimitHonorsBoundary()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+    QTcpSocket client;
+    client.connectToHost(QHostAddress::LocalHost, server.serverPort());
+    QVERIFY(client.waitForConnected(3000));
+    QVERIFY(server.waitForNewConnection(3000));
+
+    QTcpSocket *serverSide = server.nextPendingConnection();
+    QVERIFY(serverSide != nullptr);
+
+    lanrdp::Session session(serverSide);
+    session.setMaxIncomingPayload(lanrdp::kMaxPreAuthPayloadLen);
+    QCOMPARE(session.maxIncomingPayload(), lanrdp::kMaxPreAuthPayloadLen);
+
+    QVector<lanrdp::Frame> received;
+    QObject::connect(&session, &lanrdp::Session::frameReceived,
+                     [&received](const lanrdp::Frame &f) { received.append(f); });
+
+    // 刚好等于上限：合法，应当派发且连接保持
+    lanrdp::Frame atLimit;
+    atLimit.type    = 0x01;
+    atLimit.payload = QByteArray(int(lanrdp::kMaxPreAuthPayloadLen), 'a');
+    client.write(atLimit.serialize());
+    QVERIFY(client.waitForBytesWritten(3000));
+    QTRY_COMPARE(received.size(), 1);
+    QCOMPARE(received.at(0).payload.size(), qsizetype(lanrdp::kMaxPreAuthPayloadLen));
+    QCOMPARE(serverSide->state(), QAbstractSocket::ConnectedState);
+
+    // 上限 + 1：视为流损坏，清缓冲并断开
+    lanrdp::Frame overLimit;
+    overLimit.type    = 0x01;
+    overLimit.payload = QByteArray(int(lanrdp::kMaxPreAuthPayloadLen) + 1, 'b');
+    client.write(overLimit.serialize());
+    client.flush();
+    QTRY_VERIFY_WITH_TIMEOUT(serverSide->state() != QAbstractSocket::ConnectedState, 3000);
+    QCOMPARE(received.size(), 1);   // 超限帧不得派发
 }
 
 QTEST_GUILESS_MAIN(TestSession)

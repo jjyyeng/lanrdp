@@ -30,6 +30,7 @@ private slots:
     void outputSizeAppliesFromWorkerThread();
     void outputSizeChangeMidStreamTakesEffect();
     void reportsOpenFailureForInvalidSize();
+    void rejectsOversizedOpenDimensions();
     void stopJoinsThreadCleanly();
     void queuedFramesArriveInOrder();
     void readyTimeoutLeavesStateForRealResult();
@@ -255,6 +256,21 @@ void TestDecoderWorker::reportsOpenFailureForInvalidSize()
 
     worker->stop();  // 幂等
     delete worker;   // 析构不得 abort
+}
+
+// 超预算尺寸：open() 必须在建 MFT / 分配输出缓冲之前就拒绝，
+// 并给出可读原因（不能让人以为只是解码器暂不可用）。
+void TestDecoderWorker::rejectsOversizedOpenDimensions()
+{
+    lanrdp::H264Decoder decoder;
+
+    QVERIFY2(!decoder.open(8192, 8192), "8192×8192 超出像素预算，open 必须拒绝");
+    QVERIFY2(!decoder.lastError().isEmpty(), "拒绝时必须给出可读原因");
+    QVERIFY(!decoder.isOpen());
+
+    QVERIFY(!decoder.open(8192, 4321));   // 预算边界外
+    QVERIFY(!decoder.open(8193, 16));     // 逐边上限外
+    QVERIFY(!decoder.open(-1, 1080));     // 负数
 }
 
 // 生命周期：stop() 必须真的 join 掉线程；重复 stop() 幂等；析构不崩。

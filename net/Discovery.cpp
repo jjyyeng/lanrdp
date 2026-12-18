@@ -283,8 +283,11 @@ void Discovery::onReadyRead()
     if (!socket_)
         return;
 
-    bool changed = false;
-    while (socket_->hasPendingDatagrams()) {
+    bool changed   = false;
+    int  processed = 0;
+    // 每轮只处理有限个包：未鉴权的 UDP 可以被瞬间灌满，
+    // 一次把队列排空会把心跳 / 界面事件都拖住。
+    while (processed < kMaxDatagramsPerRound && socket_->hasPendingDatagrams()) {
         // pendingDatagramSize() 理论上不会为负，但为负时 resize() 会直接把缓冲区
         // 弄成非法状态 —— 一行守卫换「不崩」，值。
         const qint64 pending = socket_->pendingDatagramSize();
@@ -299,6 +302,7 @@ void Discovery::onReadyRead()
                                                &senderPort);
         if (n <= 0)
             break;
+        ++processed;
         buffer.resize(int(n));
 
         const auto beacon = decodeBeacon(buffer);
@@ -314,6 +318,10 @@ void Discovery::onReadyRead()
                                    return p.instanceId == beacon->instanceId;
                                });
         if (it == peers_.end()) {
+            // 列表满员：丢弃新条目。已有条目的刷新不受影响（照样走下面的 else 分支），
+            // 否则一个灌包方会把真实在线的机器全「冻住」刷新。
+            if (peers_.size() >= kMaxPeers)
+                continue;
             DiscoveredPeer peer;
             peer.instanceId = beacon->instanceId;
             peer.name       = beacon->name;
@@ -339,8 +347,10 @@ void Discovery::onReadyRead()
                                                 return a.address == sender;
                                             });
             if (sameAddress == it->addresses.end()) {
-                it->addresses.append(PeerAddress{sender, now});
-                touched = true;
+                if (it->addresses.size() < kMaxAddressesPerPeer) {
+                    it->addresses.append(PeerAddress{sender, now});
+                    touched = true;
+                }
             } else {
                 sameAddress->lastSeenMs = now;
             }
@@ -352,6 +362,10 @@ void Discovery::onReadyRead()
 
     if (changed)
         emit peersChanged();
+
+    // 预算耗尽但队列里还有包：让出一次事件循环再接着收，不能被一个发包方饿死。
+    if (processed >= kMaxDatagramsPerRound && socket_ && socket_->hasPendingDatagrams())
+        QTimer::singleShot(0, this, &Discovery::onReadyRead);
 }
 
 void Discovery::pruneExpired()

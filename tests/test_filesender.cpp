@@ -1,6 +1,7 @@
 #include <QtTest/QtTest>
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -27,6 +28,10 @@ private slots:
     void abortMarksTransferFailed();
     // 源文件在传输中途被截断/读取出错
     void reportsTruncatedFileMidTransfer();
+
+    // F-8：限速真的按速率节流；取消时发 FILE_CANCEL 且不发 FILE_END
+    void rateLimitPacesTransfer();
+    void cancelSendsFileCancelFrame();
 };
 
 namespace {
@@ -307,6 +312,87 @@ void TestFileSender::reportsTruncatedFileMidTransfer()
     QVERIFY2(!result.ok,
              "源文件在传输中变了就必须报失败，不能照常发 FILE_END 说「发送完成」");
     QVERIFY(!sender.busy());
+}
+
+// 限速：按字节速率节流，不是把文件发完就算。限速 512 KiB/s 发 3 块（192 KiB），
+// 首块立即走，后面每块要等 64 KiB / 512 KiB/s = 125 ms。
+void TestFileSender::rateLimitPacesTransfer()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    const QByteArray content = makeContent(lanrdp::kFileChunkSize * 3);
+    const QString    path    = writeTempFile(dir, QStringLiteral("limited.bin"), content);
+    QVERIFY(!path.isEmpty());
+
+    Wire wire;
+    QVERIFY(setupWire(&wire));
+
+    lanrdp::FileSender sender(wire.senderSide.get());
+    sender.setRateLimitBytesPerSecond(512 * 1024);
+    QCOMPARE(sender.rateLimitBytesPerSecond(), quint64(512 * 1024));
+
+    RunResult result;
+    watch(&sender, &result);
+
+    QElapsedTimer clock;
+    clock.start();
+    QVERIFY(sender.start(path, 71));
+    QTRY_COMPARE_WITH_TIMEOUT(result.count, 1, 5000);
+    const qint64 elapsed = clock.elapsed();
+    QVERIFY2(result.ok, qPrintable(result.message));
+    QCOMPARE(sender.sentBytes(), quint64(content.size()));
+    QVERIFY2(elapsed >= 150, qPrintable(QStringLiteral("限速没生效：只用了 %1 ms").arg(elapsed)));
+    QVERIFY2(elapsed < 4000, qPrintable(QStringLiteral("限速后耗时异常：%1 ms").arg(elapsed)));
+
+    // 限速只改节奏，不改内容：帧序仍齐全
+    QTRY_COMPARE_WITH_TIMEOUT(wire.frames.size(), 5, 5000);
+    QByteArray reassembled;
+    for (int i = 1; i <= 3; ++i)
+        reassembled.append(lanrdp::decodeFileChunk(wire.frames.at(i).payload)->data);
+    QCOMPARE(reassembled, content);
+}
+
+void TestFileSender::cancelSendsFileCancelFrame()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    // 必须大于单次 pump 预算（4 MiB），cancel() 前一定还在传
+    const QByteArray content = makeContent(6 * 1024 * 1024 + 123);
+    const QString    path    = writeTempFile(dir, QStringLiteral("cancel.bin"), content);
+    QVERIFY(!path.isEmpty());
+
+    Wire wire;
+    QVERIFY(setupWire(&wire));
+
+    lanrdp::FileSender sender(wire.senderSide.get());
+    RunResult          result;
+    watch(&sender, &result);
+
+    QVERIFY(sender.start(path, 81));
+    QVERIFY(sender.busy());
+
+    sender.cancel();
+    QCOMPARE(result.count, 1);
+    QVERIFY(!result.ok);
+    QCOMPARE(result.message, QStringLiteral("已取消发送"));
+    QVERIFY(!sender.busy());
+
+    // 对端最终收到 FILE_CANCEL（排在已发出的块之后，TCP 有序），transferId 对得上
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !wire.frames.isEmpty()
+            && wire.frames.last().type == static_cast<quint8>(lanrdp::FrameType::FileCancel),
+        5000);
+    const auto id = lanrdp::decodeFileCancel(wire.frames.last().payload);
+    QVERIFY(id.has_value());
+    QCOMPARE(*id, 81u);
+
+    // 取消不是「发送完成」：不能有 FILE_END
+    for (const lanrdp::Frame &frame : wire.frames) {
+        QVERIFY2(frame.type != static_cast<quint8>(lanrdp::FrameType::FileEnd),
+                 "取消后不该再发 FILE_END");
+    }
 }
 
 QTEST_GUILESS_MAIN(TestFileSender)

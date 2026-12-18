@@ -20,11 +20,13 @@ private slots:
     void headerRoundTrip();
     void chunkRoundTrip();
     void endRoundTrip();
+    void cancelRoundTrip();
 
     void headerRejectsBogus();
     void chunkRejectsBogus();
     void chunkRejectsOversizedPayload();
     void endRejectsBogus();
+    void cancelRejectsBogus();
 
     void sanitizeStripsPathTraversal();
     void sanitizeHandlesReservedAndEmptyNames();
@@ -92,6 +94,16 @@ void TestFileTransfer::endRoundTrip()
     QCOMPARE(decoded->transferId, 9u);
     QCOMPARE(decoded->bytesSent, 123456789ull);
     QCOMPARE(decoded->sha256, end.sha256);
+}
+
+void TestFileTransfer::cancelRoundTrip()
+{
+    const QByteArray payload = lanrdp::encodeFileCancel(0x89ABCDEFu);
+    QCOMPARE(payload.size(), int(lanrdp::kFileCancelSize));
+
+    const auto decoded = lanrdp::decodeFileCancel(payload);
+    QVERIFY(decoded.has_value());
+    QCOMPARE(*decoded, 0x89ABCDEFu);
 }
 
 // ---------------------------------------------------------------------------
@@ -172,6 +184,16 @@ void TestFileTransfer::endRejectsBogus()
     QVERIFY(!lanrdp::decodeFileEnd(QByteArray()).has_value());
     QVERIFY(!lanrdp::decodeFileEnd(good.left(int(lanrdp::kFileEndSize) - 1)).has_value());
     QVERIFY(!lanrdp::decodeFileEnd(good + '\0').has_value());
+}
+
+void TestFileTransfer::cancelRejectsBogus()
+{
+    const QByteArray good = lanrdp::encodeFileCancel(5);
+
+    QVERIFY(!lanrdp::decodeFileCancel(QByteArray()).has_value());
+    QVERIFY(!lanrdp::decodeFileCancel(good.left(3)).has_value());
+    QVERIFY2(!lanrdp::decodeFileCancel(good + '\0').has_value(),
+             "多一个字节也必须拒绝（严格 4 字节）");
 }
 
 // ---------------------------------------------------------------------------

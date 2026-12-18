@@ -10,11 +10,18 @@ constexpr quint8 kFlagKeyframe = 1u << 0;
 
 } // namespace
 
+bool isValidH264Size(quint32 width, quint32 height)
+{
+    if (width == 0 || height == 0)
+        return false;
+    if (width > kH264MaxDimension || height > kH264MaxDimension)
+        return false;
+    return static_cast<quint64>(width) * static_cast<quint64>(height) <= kH264MaxPixels;
+}
+
 QByteArray encodeH264Frame(const H264Frame &frame)
 {
-    if (frame.width == 0 || frame.height == 0)
-        return {};
-    if (frame.width > kH264MaxDimension || frame.height > kH264MaxDimension)
+    if (!isValidH264Size(frame.width, frame.height))
         return {};
     if (frame.bitstream.isEmpty())
         return {};
@@ -36,9 +43,7 @@ std::optional<H264Frame> decodeH264Frame(const QByteArray &payload)
     const quint32 width  = le::readU32(payload, 0);
     const quint32 height = le::readU32(payload, 4);
 
-    if (width == 0 || height == 0)
-        return std::nullopt;
-    if (width > kH264MaxDimension || height > kH264MaxDimension)
+    if (!isValidH264Size(width, height))
         return std::nullopt;
 
     H264Frame frame;

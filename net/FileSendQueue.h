@@ -38,6 +38,8 @@ public:
     std::uint32_t nextTransferId() const { return nextTransferId_; }
 
     // 逐个发，不带清单。已有在途的那份不会被打断，追加到队尾。
+    // 0 字节文件无法通过 FILE_HEADER（协议拒收 totalSize == 0），这里直接跳过
+    // 并 emit skippedEmptyFiles；其余文件照常排队。
     bool enqueue(const QStringList &paths);
 
     // 先发剪贴板文件清单（CLIPBOARD_FILES）再逐个发：对端据此知道「要凑几个」。
@@ -49,11 +51,23 @@ public:
     // 中止在途那份并清空队列（不留半批）。会话要没了 / 用户主动断开时调用。
     void abort();
 
+    // 用户主动取消：中止在途那份（发 FILE_CANCEL 让对端立刻清理）并清空整批。
+    // 与 abort() 区别只在语义 —— 对端与日志看到的是「已取消发送」。
+    void cancel();
+
+    // 发送速率上限（字节/秒，0 = 不限）。构造前设置也会在建起 FileSender 时生效，
+    // 改速率时对在途那份立即生效。
+    void    setRateLimitBytesPerSecond(quint64 bytesPerSec);
+    quint64 rateLimitBytesPerSecond() const { return rateBytesPerSec_; }
+
 signals:
     void started(const QString &fileName, quint64 total);
     void progress(quint64 sent, quint64 total);
     void finished(bool ok, const QString &path, const QString &message);
     void logMessage(const QString &text);
+    // 跳过了 count 个 0 字节文件；anyLeft = 过滤后是否还有可发送的文件。
+    // 队列本身不写面向用户的文案，由上层（控制端 / 被控端）翻译并展示。
+    void skippedEmptyFiles(int count, bool anyLeft);
 
 private:
     void ensureSender();
@@ -64,6 +78,7 @@ private:
     // 等着的文件（本地绝对路径），队首就是下一个要 start() 的。
     QStringList  queue_;
     std::uint32_t nextTransferId_ = 1;
+    quint64       rateBytesPerSec_ = 0;
 };
 
 } // namespace lanrdp

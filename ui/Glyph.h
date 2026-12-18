@@ -37,6 +37,7 @@ enum class Shape {
     Disconnect,    // 圆圈加一道斜杠（断开这一条连接）
     CloseCell,     // 叉（关掉这一格）
     NewConnection, // 屏幕 + 加号（再连一台）
+    Text,          // 方框里一个 T（发送文字：文本直送）
 };
 
 QIcon   icon(Shape shape, const QColor &color);

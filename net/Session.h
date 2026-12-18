@@ -40,6 +40,13 @@ public:
     void sendFrame(const Frame &frame);
     void sendFrame(std::uint8_t type, const QByteArray &payload = QByteArray());
 
+    // 入站单帧载荷上限。默认 = 协议总上限 kMaxPayloadLen。
+    // 握手期间 HostServer 把它压到 kMaxPreAuthPayloadLen，鉴权通过后再放开：
+    // 未认证连接只有几十字节的握手帧，不该按 32 MiB 声明把接收缓冲撑起来。
+    // 传 0 或超过协议总上限的值 = 恢复默认（总上限）。
+    void          setMaxIncomingPayload(std::uint32_t bytes);
+    std::uint32_t maxIncomingPayload() const { return maxIncomingPayload_; }
+
     // 距离「最后一次收到对端字节」过去了多少毫秒。
     // 从未收到过任何字节时返回 kNeverReceivedMs。
     //
@@ -73,6 +80,7 @@ private:
 
     QTcpSocket *socket_ = nullptr;
     QByteArray  rxbuf_;
+    std::uint32_t maxIncomingPayload_ = kMaxPayloadLen;
 
     // 已从 rxbuf_ 前端消费掉、但尚未物理丢弃的字节数。
     // 旧的 rxbuf_.remove(0, consumed) 每帧都要整体前移剩余字节，N 字节里塞
