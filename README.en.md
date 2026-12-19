@@ -17,15 +17,26 @@ external services, no installer.
   which one to stream (one at a time)
 - **Input token**: only one viewer can drive mouse and keyboard at a time — request it, yield it,
   or have the host revoke it
+- **Send text**: the viewer's floating bar has **Send text**, which delivers a block of text straight
+  into the focused field on the host (for when an IME cannot type Chinese remotely; requires the
+  input token)
+- **Remote cursor**: the viewer shows the host's mouse cursor shape and position
 - **H.264 compression** (Media Foundation), or turn it off and send raw frames
-- **File transfer in both directions** (the receiver picks the folder; 4 GiB per file):
+- **File transfer in both directions** (the receiver picks the folder; 4 GiB per file, up to 8 GiB
+  received per connection):
   - Viewer → host: drag a file onto the view; or copy files elsewhere and click **Send file** on
     that cell's floating bar (**copying alone sends nothing** — up to 64 files per send). The small
     arrow on the right of the button is **Choose file…**
   - Host → viewer: copy files inside the remote view (Ctrl+C) and paste them on your own machine
     (Ctrl+V); or use **Host → Send file…** to pick files yourself and send them to whoever is
     currently driving this machine (unavailable while nobody is)
-- **Two-way clipboard sync**: text and files; images and HTML are not synced
+  - Sending can be rate-limited under *Settings…* → **Send rate limit** (unlimited by default); the
+    **Cancel** button next to the status-bar progress bar stops an in-progress send in either
+    direction
+  - A completed receive pops a small toast in the lower-right corner with the saved path; **Host →
+    Open receive folder** opens it directly
+- **Two-way clipboard sync**: text and files (can be switched off under *Settings…*); images and
+  HTML are not synced
 - **LAN auto-discovery**: *New Connection* lists machines currently waiting for viewers — click a
   row to fill in address and port (a machine with two network cables shows one row per address;
   pick whichever route you want). Typing the address by hand still works when discovery finds
@@ -45,9 +56,10 @@ external services, no installer.
   notification area and sharing continues
 - **Single instance** (optional, off by default): launching again focuses the existing window
   instead of opening a second one
-- **Six switches in one place — *Settings…***: reconnect automatically / receive remote audio /
-  minimize to tray / one window at a time / start waiting for connections at launch / mouse and
-  keyboard. All are remembered except *mouse and keyboard*, which is re-approved on every launch
+- **Seven switches in one place — *Settings…***: reconnect automatically / sync clipboard / receive
+  remote audio / minimize to tray / one window at a time / start waiting for connections at launch /
+  mouse and keyboard — plus a **Send rate limit** dropdown (unlimited / 10 / 5 / 2 / 1 MB/s /
+  512 KB/s). All are remembered except *mouse and keyboard*, which is re-approved on every launch
 - **Quality readout**: hover the status bar to see round-trip time and decode time, plus a one-line
   verdict such as "network latency is high" or "this machine can't keep up with decoding"
 - **UI in Chinese or English**: *Settings → Language* offers 中文 / English / Follow system, and the
@@ -91,7 +103,8 @@ the steps below.
    enter the same password → OK
 3. Once connected: double-click a cell title (or click **Maximize** on the floating bar) to enlarge
    it, `Esc` to exit; drop files onto the view to transfer them; input-token state is shown on the
-   floating bar
+   floating bar. If an IME cannot type Chinese remotely, click **Send text** on the floating bar to
+   send the text directly
 4. Copied files elsewhere with Ctrl+C? **Send file** on that cell's floating bar lights up — click
    it to actually send. For any other file, use the small arrow on the right of the button →
    **Choose file…**. The other direction works too: copy files inside the remote view (Ctrl+C) and
