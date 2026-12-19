@@ -75,6 +75,29 @@ struct CursorSnapshot
 QImage decodeDxgiPointerShape(quint32 type, quint32 width, quint32 height, quint32 pitch,
                               const QByteArray &pixels);
 
+// 解析一帧的指针更新（纯函数，便于单测）。
+// DXGI 的 PointerPosition.Visible=false 有两种成因：
+//   · 指针只是被隐藏（Windows「打字时隐藏指针」等），位置仍在当前屏内；
+//   · 指针移出了被复制的显示器（多屏）。
+// DXGI 规定 Visible=false 时 Position 无效，所以用 GetCursorPos 的真实位置区分：
+// 仍在 monitorRect 内就保持可见（用真实位置），移出才回报不可见。
+// dxgiX/dygiY 仅在 dxgiVisible=true 时采用（相对输出左上角）；screenX/screenY 为
+// GetCursorPos 的屏幕坐标（仅 screenPosValid=true 时有效，决定光标点是否在本屏内）。
+// hotspotX/hotspotY 为光标形状热点（DXGI_OUTDUPL_POINTER_SHAPE_INFO::HotSpot）：
+// GetCursorPos 给的是热点位置，而协议传的是形状左上角，回报位置时换算
+// （左上角 = 光标点 − 热点；可能为负，归一化时钳到 0）。width/height 为模式尺寸。
+struct PointerUpdate
+{
+    bool    visible = false;
+    quint16 nx      = 0;
+    quint16 ny      = 0;
+};
+
+PointerUpdate resolvePointerUpdate(bool dxgiVisible, int dxgiX, int dxgiY,
+                                   bool screenPosValid, int screenX, int screenY,
+                                   const QRect &monitorRect, int width, int height,
+                                   int hotspotX = 0, int hotspotY = 0);
+
 // 基于 DXGI Desktop Duplication 的桌面抓屏（默认主显示器，可指定输出）。
 //
 // 注意：Desktop Duplication 只能抓取“已登录的活动桌面会话”，
@@ -193,6 +216,8 @@ private:
     bool        cursorShapeSet_ = false;
     quint32     cursorShapeRev_ = 0;
     CursorShape cursorShape_;
+    int         cursorHotX_     = 0;   // 形状热点（GetCursorPos -> 左上角换算用）
+    int         cursorHotY_     = 0;
 };
 
 } // namespace lanrdp

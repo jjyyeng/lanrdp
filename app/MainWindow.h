@@ -50,6 +50,7 @@ class SingleInstanceGuard;
 class ScreenRenderer;
 class Session;
 class TaskbarBadge;
+class ToastWindow;
 class TrayController;
 class ViewGrid;
 }
@@ -389,6 +390,11 @@ private:
 
     void log(const QString &line);
     void setStatusText(const QString &text);
+    // 状态栏临时提示：显示 ms 毫秒后恢复原状（期间若来了真实状态更新则让位）。
+    void showTransientStatus(const QString &text, int ms);
+    // 右下角自绘提示窗（接收完成 / 收进托盘说明）。不走系统通知 ——
+    // Win11 上 Shell_NotifyIcon(NIF_INFO) 常静默不显示。首次用到才创建。
+    void showToast(const QString &title, const QString &body);
 
     // 对端断开 / 被踢 / 主动断开：复位界面（**只做 UI**，
     // 拆会话等内核清理已归 lanrdp::ClientConnection::teardown）。
@@ -489,6 +495,9 @@ private:
     std::unique_ptr<lanrdp::LogPort> logPort_;
 
     QLabel       *statusLabel_  = nullptr;
+    // 状态栏临时提示的恢复计时与「提示前」的文案（见 showTransientStatus）。
+    QTimer       *statusTransientTimer_ = nullptr;
+    QString       statusTransientRestore_;
     // 状态栏「就绪」这个空闲态的**当前语言写法**。语言切换时拿它判断
     // 「状态栏此刻是不是还停在空闲态」—— 是才重写，否则会把传输进度 /
     // 连接结果这类正显示着的消息冲掉。
@@ -539,8 +548,10 @@ private:
     // 通知区域常驻图标。**永远存在**，但没打开开关时它连平台接口都不碰 ——
     // 这样「默认关」在代码层面就是真的什么都不做，而不是建了再藏。
     std::unique_ptr<lanrdp::TrayController> tray_;
+    // 自绘提示窗（不挂在本窗口下面 —— 主窗口收进托盘隐藏时它还得能弹）。
+    std::unique_ptr<lanrdp::ToastWindow> toast_;
     bool trayResident_ = false;
-    // 收进托盘时的说明气泡只弹一次 —— 每次最小化都弹就是骚扰。
+    // 收进托盘时的说明提示只弹一次 —— 每次最小化都弹就是骚扰。
     bool trayHintShown_ = false;
 
     // 单实例协调器。开关首次打开时才创建（默认关 = 连对象都没有）。

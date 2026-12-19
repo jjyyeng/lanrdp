@@ -22,6 +22,7 @@
 #include "app/SingleInstance.h"
 #include "app/TaskbarBadge.h"
 #include "ui/Theme.h"
+#include "app/ToastWindow.h"
 #include "app/TrayController.h"
 #include "app/WindowStatus.h"
 #include "host/HostController.h"
@@ -61,6 +62,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QResizeEvent>
+#include <QScreen>
 #include <QShowEvent>
 #include <QStatusBar>
 #include <QStringList>
@@ -264,6 +266,7 @@ MainWindow::MainWindow(const QString &logFilePath, const QString &sessionFilePat
     // 三个菜单动作直接接到既有路径上 —— 停止共享走 stopHost()（真停监听），
     // 不是 dropAllClients()，后者踢了人还能再连进来，叫「停止共享」名不副实。
     tray_ = std::make_unique<lanrdp::TrayController>();
+    tray_->setLogSink([this](const QString &line) { log(line); });
     connect(tray_.get(), &lanrdp::TrayController::restoreRequested, this,
             [this]() { bringToFront(); });
     connect(tray_.get(), &lanrdp::TrayController::stopSharingRequested, this,
@@ -364,13 +367,14 @@ MainWindow::MainWindow(const QString &logFilePath, const QString &sessionFilePat
                 if (ok) {
                     log(QStringLiteral("文件已接收并校验通过：%1").arg(path));
                     // 强提示：文件名 + 落盘目录都摊在状态栏（路径同时留在日志里）；
-                    // 托盘可见时再弹一次气泡，避免窗口被最小化后毫无感知。
+                    // 再在自己画的提示窗里弹一次，窗口被最小化 / 收进托盘也看得到。
+                    // 不走系统托盘气泡 —— Win11 上它常静默不显示（见 ToastWindow）。
                     const QString dir = QFileInfo(path).absolutePath();
                     setStatusText(tr("文件接收完成：%1（已保存到 %2）")
                                       .arg(QFileInfo(path).fileName(), dir));
-                    if (tray_)
-                        tray_->notify(tr("收到文件"),
-                                      tr("%1 已保存到 %2").arg(QFileInfo(path).fileName(), dir));
+                    showToast(tr("收到文件"),
+                              tr("%1 已保存到 %2").arg(QFileInfo(path).fileName(), dir));
+                    log(QStringLiteral("接收完成：已弹出提示窗"));
                 } else if (message == QStringLiteral("对方取消了发送")) {
                     log(QStringLiteral("对方取消了文件发送"));
                     setStatusText(tr("对方取消了文件发送"));
@@ -527,6 +531,16 @@ bool MainWindow::hasToken() const
 
 MainWindow::~MainWindow()
 {
+    // 诊断日志出口挂在子对象上：先摘掉，免得拆窗口时还有回调写进已失效的 logPort_。
+    if (tray_)
+        tray_->setLogSink({});
+    if (toast_)
+        toast_->setLogSink({});
+    for (lanrdp::RemoteView *v : std::as_const(views_)) {
+        if (v && v->renderer())
+            v->renderer()->setLogSink({});
+    }
+
     // ⚠️ 停机顺序**不能动**：
     //   ① `stopHost()` 必须在线程**还活着**时调 —— 它走阻塞投递，线程一停就永久死锁。
     //   ② `wait()` 必须是**无限**的：带超时的话，超时后只能「在仍在跑的线程上删对象」，
@@ -748,7 +762,8 @@ lanrdp::RemoteView *MainWindow::addView()
     auto *v = new lanrdp::RemoteView(grid_);
     views_.append(v);
 
-    wireView(v);   // 条上控件 -> 本窗口（每格只接一次）
+    wireView(v);            // 条上控件 -> 本窗口（每格只接一次）
+    wireRendererInput(v);   // 画面键鼠 / 拖拽 -> 这一格的当前连接（每格只接一次）
 
     // 新格继承「悬浮条是否收起」这个全局偏好（否则收起之后再开新连接，
     // 条会突然又冒出来，像是设置没生效）。
@@ -1460,6 +1475,8 @@ void MainWindow::applyUiTheme(lanrdp::theme::Mode mode)
 
     if (tray_)
         tray_->applyTheme();
+    if (toast_)
+        toast_->applyTheme();
 
     refreshThemeMenu();
 
@@ -1597,11 +1614,11 @@ void MainWindow::changeEvent(QEvent *event)
 
     // 第一次收进托盘要说一声：Win11 默认把新图标塞进任务栏的隐藏图标区，
     // 不说的话用户只看见窗口不见了。只提示一次，每次最小化都弹就是骚扰。
-    if (!trayHintShown_ && tray_) {
+    if (!trayHintShown_) {
         trayHintShown_ = true;
-        tray_->notify(tr("仍在后台运行"),
-                      tr("图标可能收在任务栏右下角的隐藏图标里，"
-                                     "双击它即可恢复窗口。"));
+        showToast(tr("仍在后台运行"),
+                  tr("图标可能收在任务栏右下角的隐藏图标里，"
+                                 "双击它即可恢复窗口。"));
     }
 }
 
@@ -1622,12 +1639,11 @@ void MainWindow::closeEvent(QCloseEvent *event)
     event->ignore();
     hide();
 
-    if (tray_)
-        tray_->notify(tr("仍在后台共享"),
-                      hostState_.clients.isEmpty()
-                          ? tr("还在等待同事连接。要彻底退出，请在托盘图标上选【退出】。")
-                          : tr("同事仍能看到本机画面。要彻底停止，请在托盘图标上选"
-                                           "【停止共享】或【退出】。"));
+    showToast(tr("仍在后台共享"),
+              hostState_.clients.isEmpty()
+                  ? tr("还在等待同事连接。要彻底退出，请在托盘图标上选【退出】。")
+                  : tr("同事仍能看到本机画面。要彻底停止，请在托盘图标上选"
+                                   "【停止共享】或【退出】。"));
 }
 
 void MainWindow::applyTrayResident(bool on)
@@ -1641,9 +1657,9 @@ void MainWindow::applyTrayResident(bool on)
     if (!on)
         return;
 
-    // 图标登记是异步的，刚发完请求还问不出结果 —— 等它落定再判断，
-    // 免得「刚挂上就被宣布挂不上」。
-    QTimer::singleShot(1000, this, [this]() {
+    // 图标登记是异步的，重试窗口约 5 s（见 TrayController::probeShell）——
+    // 等窗口过完再判断，免得「刚挂上就被宣布挂不上」。
+    QTimer::singleShot(5500, this, [this]() {
         if (trayResident_ && tray_ && !tray_->isVisible()) {
             // 没有通知区域，或者图标被外壳拒收（进程完整性不足）。说清楚，别让人
             // 以为勾了就有 —— 这种情况下最小化只是普通最小化，窗口还在任务栏上。
@@ -1895,11 +1911,18 @@ void MainWindow::scheduleDisplayBudget()
 // 把**这一格**画面上的键鼠 / 拖拽接到这一格那条连接。
 // 「跟随来源」而不是「跟随选中」：用户是在第 2 格的画面上按的键，那就该发给第 2 路
 // —— 事件本身已经指明了是哪一路，用「当前选中格」反而会发错。
+//
+// ⚠️ 只在 addView() 里接一次：渲染器与格同生命周期，连接可以换（关闭唯一格后
+// 再连、或新开一格）。在「新建连接」处重复调用会往同一个渲染器上叠第二份 λ
+// ⇒ 一次按键发 N 帧 —— 用户实测单按一下字母出现 2~3 个。
 void MainWindow::wireRendererInput(lanrdp::RemoteView *view)
 {
     if (!view)
         return;
     lanrdp::ScreenRenderer *renderer = view->renderer();
+    if (!renderer)
+        return;
+    renderer->setLogSink([this](const QString &line) { log(line); });
 
     connect(renderer, &lanrdp::ScreenRenderer::mouseMoved, this, [this, view](quint16 nx, quint16 ny) {
         auto *c = connectionOf(view);
@@ -2020,6 +2043,13 @@ void MainWindow::wireConnection(lanrdp::RemoteView *view)
                     view->renderer()->releaseAllPressed();
             });
 
+    // 申请被拒（对方已锁定 / 正有其他人操作）：被控端拒绝没有界面反馈，
+    // 只在状态栏闪一句，6 秒后自动恢复；不给的话用户只看到操作没反应。
+    connect(c, &lanrdp::ClientConnection::tokenRequestRejected,
+            this, [this]() {
+                showTransientStatus(tr("操作权申请被拒：对方已锁定操作，或正有其他人操作"), 6000);
+            });
+
     connect(c, &lanrdp::ClientConnection::handshakeFinished,
             this, [this, view](bool ok, const QString &message) {
                 if (ok) {
@@ -2113,9 +2143,9 @@ void MainWindow::wireConnection(lanrdp::RemoteView *view)
                     const QString dir = QFileInfo(path).absolutePath();
                     setStatusText(tr("收到对方的文件：%1（已保存到 %2）")
                                       .arg(QFileInfo(path).fileName(), dir));
-                    if (tray_)
-                        tray_->notify(tr("收到文件"),
-                                      tr("%1 已保存到 %2").arg(QFileInfo(path).fileName(), dir));
+                    showToast(tr("收到文件"),
+                              tr("%1 已保存到 %2").arg(QFileInfo(path).fileName(), dir));
+                    log(QStringLiteral("接收完成：已弹出提示窗"));
                 } else if (message == QStringLiteral("对方取消了发送")) {
                     log(QStringLiteral("对方取消了文件发送"));
                     setStatusText(tr("对方取消了文件发送"));
@@ -2207,9 +2237,54 @@ void MainWindow::log(const QString &line)
 
 void MainWindow::setStatusText(const QString &text)
 {
+    // 真实状态来了：取消还没到点的临时提示恢复，免得它稍后把新状态改回旧文案。
+    if (statusTransientTimer_)
+        statusTransientTimer_->stop();
     if (statusLabel_)
         statusLabel_->setText(text);
     statusBar()->showMessage(text);
+}
+
+void MainWindow::showTransientStatus(const QString &text, int ms)
+{
+    if (!statusLabel_)
+        return;
+    if (!statusTransientTimer_) {
+        statusTransientTimer_ = new QTimer(this);
+        statusTransientTimer_->setObjectName(QStringLiteral("statusTransientTimer"));
+        statusTransientTimer_->setSingleShot(true);
+        connect(statusTransientTimer_, &QTimer::timeout, this, [this]() {
+            if (statusLabel_)
+                statusLabel_->setText(statusTransientRestore_);
+        });
+    }
+    // 连续提示（冷却过后又被拒）时保留第一次记下的原文案，不要把自己的提示当成原状。
+    if (!statusTransientTimer_->isActive())
+        statusTransientRestore_ = statusLabel_->text();
+    statusLabel_->setText(text);
+    statusTransientTimer_->start(ms);
+    statusBar()->showMessage(text, ms);
+}
+
+void MainWindow::showToast(const QString &title, const QString &body)
+{
+    log(QStringLiteral("提示窗：请求显示「%1」/「%2」").arg(title, body));
+
+    if (!toast_) {
+        toast_ = std::make_unique<lanrdp::ToastWindow>();
+        toast_->setLogSink([this](const QString &line) { log(line); });
+    }
+    toast_->showToast(title, body);
+
+    // 真机排查：show() 后立刻读可见性未必可靠，落定后再记一次实际状态。
+    QTimer::singleShot(250, this, [this]() {
+        if (!toast_)
+            return;
+        log(QStringLiteral("提示窗：250 ms 后 visible=%1 geometry=(%2,%3 %4x%5)")
+                .arg(toast_->isVisible() ? 1 : 0)
+                .arg(toast_->x()).arg(toast_->y())
+                .arg(toast_->width()).arg(toast_->height()));
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -3427,7 +3502,6 @@ void MainWindow::startConnect(const QString &host, quint16 port, const QString &
     if (!view->connection()) {
         view->setConnection(std::make_unique<lanrdp::ClientConnection>());
         wireConnection(view);      // 该格连接 -> 本窗口与该格
-        wireRendererInput(view);   // 该格画面的键鼠 / 拖拽 -> 该格连接
         view->connection()->setAutoReconnectEnabled(autoReconnectOn_);
         view->connection()->setInputEnabled(inputEnabled_);
         view->renderer()->setInputEnabled(inputEnabled_);

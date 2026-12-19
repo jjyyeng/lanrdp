@@ -69,6 +69,8 @@ private slots:
     void fileFramesRequireTheInputToken();
     // 令牌申请被拒后进入冷却：期间按键不再反复重发 TokenReq
     void rejectedTokenRequestCoolsDown();
+    // 令牌申请被拒给一行可见提示；持令牌被收回仍按「收回」提示
+    void rejectedTokenRequestLogsRefusal();
     // 文本直送：未持令牌不发帧（只申请）、持令牌发 INPUT_TEXT、空串/超长本地拒绝
     void sendTextSendsInputText();
     // 远端光标帧（v8）：合法帧转发为信号、坏载荷静默丢弃、断连发 cursorReset
@@ -899,6 +901,81 @@ void TestClientConnection::fileFramesRequireTheInputToken()
     QFile back(landed.first());
     QVERIFY(back.open(QIODevice::ReadOnly));
     QCOMPARE(back.readAll(), body);
+
+    conn.disconnectNow();
+}
+
+// 令牌申请被拒时给一行可见提示（对方已锁定 / 已有其他控制端持有）：
+// 否则控制端只看到操作没有反应，原因只能去被控端日志里找。
+// 持着令牌被收回（机主收回 / 开了遮挡）仍走「已被对方收回」那条，不能误报成申请被拒。
+void TestClientConnection::rejectedTokenRequestLogsRefusal()
+{
+    lanrdp::HostServer host(QStringLiteral("secret"));
+    lanrdp::AuthBackoff::Config cfg;
+    cfg.baseDelayMs = 0;
+    cfg.maxDelayMs  = 0;
+    host.setBackoffConfig(cfg);
+    QVERIFY(host.listen(0, QHostAddress::LocalHost));
+
+    lanrdp::Session *peer = nullptr;
+    QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
+                     [&peer](lanrdp::Session *session) {
+                         peer = session;
+                         // 模拟「已锁定 / 已有其他控制端持有」：每个 TokenReq 都回 TokenRelease
+                         QObject::connect(session, &lanrdp::Session::frameReceived, session,
+                                          [session](const lanrdp::Frame &f) {
+                                              if (f.type
+                                                  != static_cast<std::uint8_t>(
+                                                      lanrdp::FrameType::TokenReq))
+                                                  return;
+                                              lanrdp::Frame release;
+                                              release.type = static_cast<std::uint8_t>(
+                                                  lanrdp::FrameType::TokenRelease);
+                                              session->sendFrame(release);
+                                          });
+                     });
+
+    lanrdp::ClientConnection conn;
+    conn.setInputEnabled(true);
+    QSignalSpy logs(&conn, &lanrdp::ClientConnection::logMessage);
+    QSignalSpy rejected(&conn, &lanrdp::ClientConnection::tokenRequestRejected);
+    conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
+    QTRY_VERIFY(conn.ready());
+    QTRY_VERIFY(peer != nullptr);
+
+    auto hasLog = [&logs](const QString &needle) {
+        for (const QList<QVariant> &args : logs) {
+            if (args.value(0).toString().contains(needle))
+                return true;
+        }
+        return false;
+    };
+
+    // 连上后自动申请一次 → 被拒：必须有一行提示，且仍未持有操作权
+    QTRY_VERIFY_WITH_TIMEOUT(hasLog(QStringLiteral("操作权申请被拒")), 3000);
+    QVERIFY(!conn.hasToken());
+
+    // 对方之后解锁并授予：正常拿到令牌
+    lanrdp::Frame grant;
+    grant.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenGrant);
+    peer->sendFrame(grant);
+    QTRY_VERIFY(conn.hasToken());
+
+    // 持令牌后被收回（如开了遮挡）：只提示「已被对方收回」，不追加申请被拒
+    lanrdp::Frame release;
+    release.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenRelease);
+    peer->sendFrame(release);
+    QTRY_VERIFY(!conn.hasToken());
+    QTRY_VERIFY_WITH_TIMEOUT(hasLog(QStringLiteral("操作权已被对方收回")), 3000);
+
+    int refused = 0;
+    for (const QList<QVariant> &args : logs) {
+        if (args.value(0).toString().contains(QStringLiteral("操作权申请被拒")))
+            ++refused;
+    }
+    QCOMPARE(refused, 1);
+    // 界面提示走独立信号：只在「申请被拒」发一次；持令牌被收回不该触发它
+    QCOMPARE(rejected.count(), 1);
 
     conn.disconnectNow();
 }

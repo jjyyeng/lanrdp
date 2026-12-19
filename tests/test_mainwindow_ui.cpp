@@ -272,6 +272,8 @@ private slots:
     void clickingHintEnablesInput();
     // · 「按住键 → 关开关 → 抬起仍要发出」完整链条（远端卡键）
     void turningOffSwitchReleasesPressedKey();
+    // · 关闭唯一格再重连，画面接线不能叠第二份（单按一次只发一帧）
+    void closingSingleCellAndReconnectingDoesNotDuplicateInput();
 
     // 心跳只能单向（定时器）驱动 —— 被控端不能对收到的 Heartbeat 回帧
     void hostDoesNotEchoHeartbeat();
@@ -2903,6 +2905,10 @@ void TestMainWindowUi::lockedInputDoesNotFloodTokenRequests()
     auto *hostLog = host.logPort();   // 判据改读日志端口（UI 已无日志区）
     host.clearLog();
 
+    auto *clientStatus = client.findChild<QLabel *>(QStringLiteral("statusLabel"));
+    QVERIFY2(clientStatus, "控制端状态栏标签应当存在");
+    const QString statusBeforeRefusal = clientStatus->text();
+
     // 模拟「用户按住按键 / 猛点鼠标」：连发 200 条输入。
     // 客户端被拒后有 300 ms 冷却，连发这一波里最多只会触发第一次申请；
     // 等冷却过去再补一次按键，确保「确实发生过拒绝」（否则下面的断言会空过）。
@@ -2913,6 +2919,18 @@ void TestMainWindowUi::lockedInputDoesNotFloodTokenRequests()
     client.sendMouseButton(0, true);
     client.sendMouseButton(0, false);
     QTest::qWait(150);
+
+    // 控制端本身要有界面反馈：状态栏显示「申请被拒」而不是静默无反应
+    QTRY_VERIFY_WITH_TIMEOUT(
+        clientStatus->text().contains(QStringLiteral("操作权申请被拒")), 1000);
+
+    // 临时提示到点恢复原文案（不真的等 6 秒：手动触发计时器 timeout）
+    auto *timer = client.findChild<QTimer *>(QStringLiteral("statusTransientTimer"));
+    QVERIFY2(timer, "状态栏临时提示应当有恢复计时器");
+    QVERIFY(timer->isActive());
+    timer->stop();
+    QMetaObject::invokeMethod(timer, "timeout");
+    QTRY_COMPARE(clientStatus->text(), statusBeforeRefusal);
 
     int denyCount = 0;
     for (const QString &line : hostLog->lines()) {
@@ -3999,6 +4017,61 @@ void TestMainWindowUi::turningOffSwitchReleasesPressedKey()
     QTRY_COMPARE(keys.count(), 1);
     QCOMPARE(keys.at(0).at(1).toBool(), false);
     QCOMPARE(renderer->inputEnabled(), false);
+}
+
+// 关闭唯一格再重连：一次按键仍然只发一帧。
+//
+// 曾经：关闭唯一格（takeConnection 但保留 view）后再 startConnect 复用同一 view，
+// 会再次 wireRendererInput ⇒ 同一个渲染器上叠第二份 λ。每次按键发 N 帧，
+// 被控端出现 2~3 个相同字符（用户 12-19 真机发现）。
+void TestMainWindowUi::closingSingleCellAndReconnectingDoesNotDuplicateInput()
+{
+    // 用真窗口当被控端（裸 HostServer 不发令牌，KeyDown 会被令牌门控挡掉）
+    MainWindow host(testLogPath());
+    quint16    hostPort = 0;
+    QObject::connect(&host, &MainWindow::listening, &host,
+                     [&hostPort](quint16 p) { hostPort = p; });
+    host.startHost(0, QStringLiteral("secret"));
+    QTRY_VERIFY(hostPort != 0);
+
+    MainWindow w(testLogPath());
+    w.startConnect(QStringLiteral("127.0.0.1"), hostPort, QStringLiteral("secret"));
+    QTRY_VERIFY(w.clientReady());
+    QTRY_VERIFY(w.viewAt(0)->connection()->hasToken());
+    w.setInputEnabledForTest(true);
+
+    auto *view = w.viewAt(0);
+    QVERIFY(view);
+    auto *renderer = view->renderer();
+    QVERIFY(renderer);
+    QTRY_VERIFY(renderer->inputEnabled());
+
+    // 唯一格的【关闭】：连接对象被扔掉、格保留成空态
+    view->closeCellButton()->click();
+    QTRY_VERIFY(!view->hasConnection());
+    QCOMPARE(w.viewAt(0), view);
+
+    // 再连同一格（复用 view，新建连接对象）
+    w.startConnect(QStringLiteral("127.0.0.1"), hostPort, QStringLiteral("secret"));
+    QTRY_VERIFY(w.clientReady());
+    QCOMPARE(w.viewAt(0), view);
+
+    auto *conn = view->connection();
+    QVERIFY(conn);
+    QTRY_VERIFY(conn->hasToken());
+    QTRY_VERIFY(renderer->inputEnabled());
+
+    QSignalSpy sent(conn, &lanrdp::ClientConnection::inputSent);
+
+    // 按一下 A：恰一帧 KeyDown + 一帧 KeyUp（重复接线会变成 4 次）
+    QKeyEvent press(QEvent::KeyPress, Qt::Key_A, Qt::NoModifier);
+    QCoreApplication::sendEvent(renderer, &press);
+    QKeyEvent release(QEvent::KeyRelease, Qt::Key_A, Qt::NoModifier);
+    QCoreApplication::sendEvent(renderer, &release);
+
+    QCOMPARE(sent.count(), 2);
+    QCOMPARE(sent.at(0).at(0).toInt(), int(lanrdp::InputKind::KeyDown));
+    QCOMPARE(sent.at(1).at(0).toInt(), int(lanrdp::InputKind::KeyUp));
 }
 
 // 被控端同样不能对心跳「收到就回」—— 两端都回会形成无限乒乓，

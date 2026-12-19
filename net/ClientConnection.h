@@ -240,6 +240,7 @@ signals:
     void handshakeFinished(bool ok, const QString &message);  // 握手成功 / 被拒 / 未握手即断
     void readyChanged(bool ready);
     void tokenChanged(bool hasToken);
+    void tokenRequestRejected();                // 申请在途时被拒（对方锁定 / 他人持有）
     void stateChanged();                        // 需要重刷按钮可用性
     // sourceSize = **码流真实尺寸**（不是 image.size()）。
     // image 可能是等比缩小后的（见 setDisplayBudget），状态栏分辨率

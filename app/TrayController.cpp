@@ -33,6 +33,14 @@ const QColor kSharedDot(0xE2, 0x4B, 0x4A);
 // 150% 用 24、200% 用 32。只给 16 会被系统拉伸，在 150% 的机器上发虚。
 constexpr int kTraySizes[] = {16, 20, 24, 32, 40};
 
+// 通知区域登记是异步的：setVisible(true) 后每 250 ms 追问一次，窗口放宽到约 5 s
+//（登录后外壳就绪慢、explorer 重启都可能拖到几秒）。窗口过后不再自动追问 ——
+// 真挂不上时问多少次都是白问；但 setStatus() 会做限频的同步重探，晚挂上时
+// shellHasIcon_ 仍能从假修正回来。
+constexpr int kShellProbeIntervalMs       = 250;
+constexpr int kShellProbeMaxAttempts      = 20;
+constexpr int kShellReprobeMinIntervalMs  = 1000;
+
 } // namespace
 
 QString trayToolTip(TrayStatus status, int peerCount, const QString &peer)
@@ -78,6 +86,17 @@ TrayController::TrayController(QObject *parent)
 {
 }
 
+void TrayController::setLogSink(std::function<void(const QString &)> sink)
+{
+    logSink_ = std::move(sink);
+}
+
+void TrayController::writeLog(const QString &line)
+{
+    if (logSink_)
+        logSink_(line);
+}
+
 TrayController::~TrayController()
 {
     // 菜单没有父对象（QMenu 的父对象只能是 QWidget，这一层拿不到合适的），
@@ -98,23 +117,33 @@ bool TrayController::isVisible() const
 
 void TrayController::setVisible(bool on)
 {
+    writeLog(QStringLiteral("托盘：setVisible(%1) available=%2")
+                 .arg(on ? 1 : 0)
+                 .arg(available() ? 1 : 0));
+
     if (!on) {
         if (icon_)
             icon_->hide();
         shellHasIcon_ = false;
         probeRetries_ = 0;
+        shellProbeClock_.invalidate();
         return;
     }
 
     // ⚠️ 不做「请求过就跳过」的短路：上一次可能压根没建出图标（通知区域还没就绪、
     // 进程完整性不足……），一短路就再没有补上的机会。下面这些平台调用都是幂等的。
     ensureIcon();
-    if (!icon_)
+    if (!icon_) {
+        writeLog(QStringLiteral("托盘：没有创建图标（通知区域不可用），放弃显示"));
         return;
+    }
 
     refreshIcon();
     if (!icon_->isVisible())
         icon_->setVisible(true);
+
+    writeLog(QStringLiteral("托盘：已请求显示图标（Qt isVisible=%1）")
+                 .arg(icon_->isVisible() ? 1 : 0));
 
     probeRetries_ = 0;
     probeShell();
@@ -125,17 +154,23 @@ void TrayController::setVisible(bool on)
 //
 // `Shell_NotifyIconGetRect` 的返回值是唯一可信的判据：成功就说明图标真在通知
 // 区域里（在溢出区时给的是溢出按钮那个矩形），失败说明压根没登记进去。
-bool TrayController::shellKnowsIcon()
+bool TrayController::shellKnowsIcon(QString *reason)
 {
+    const auto fail = [reason](const QString &why) {
+        if (reason)
+            *reason = why;
+        return false;
+    };
+
     const HWND window = ::FindWindowW(nullptr, L"QTrayIconMessageWindow");
     if (!window)
-        return false;
+        return fail(QStringLiteral("找不到 Qt 托盘消息窗口 QTrayIconMessageWindow"));
 
     // 多开时窗口不止一个，按标题找到的可能属于另一个进程 —— 那不是我们的图标。
     DWORD owner = 0;
     ::GetWindowThreadProcessId(window, &owner);
     if (owner != ::GetCurrentProcessId())
-        return false;
+        return fail(QStringLiteral("找到的托盘消息窗口属于其它进程 pid=%1").arg(owner));
 
     using GetRectFn = HRESULT(WINAPI *)(const void *, RECT *);
     static const GetRectFn fn = [] {
@@ -151,7 +186,7 @@ bool TrayController::shellKnowsIcon()
         return resolved;
     }();
     if (!fn)
-        return false;
+        return fail(QStringLiteral("shell32.dll 里找不到 Shell_NotifyIconGetRect"));
 
     // 与 shell 约定的 NOTIFYICONIDENTIFIER 同布局；自己写一份，免得依赖 SDK 版本
     //（这个类型在部分 MinGW 头里没有）。
@@ -166,19 +201,64 @@ bool TrayController::shellKnowsIcon()
     id.uID    = 0;   // Qt 的所有图标共用一个消息窗口，靠 uID 区分，它用的是 0
 
     RECT rect {};
-    return SUCCEEDED(fn(&id, &rect));
+    const HRESULT hr = fn(&id, &rect);
+    if (FAILED(hr))
+        return fail(QStringLiteral("Shell_NotifyIconGetRect 失败 hr=0x%1")
+                        .arg(static_cast<quint32>(hr), 8, 16, QLatin1Char('0')));
+    return true;
 }
 
 void TrayController::probeShell()
 {
-    shellHasIcon_ = shellKnowsIcon();
+    if (!icon_ || !icon_->isVisible())
+        return;
+    if (shellHasIcon_)
+        return;   // 已经确认在：之前排队的重试定时器到这里直接作废
+
+    QString reason;
+    shellHasIcon_ = shellKnowsIcon(&reason);
+    shellProbeClock_.start();
+
+    if (shellHasIcon_) {
+        writeLog(QStringLiteral("托盘探针：确认图标已挂上（第 %1 次尝试）").arg(probeRetries_ + 1));
+    } else if (probeRetries_ == 0) {
+        writeLog(QStringLiteral("托盘探针：第 1 次未挂上（%1），每 %2 ms 重试，最多 %3 次")
+                     .arg(reason)
+                     .arg(kShellProbeIntervalMs)
+                     .arg(kShellProbeMaxAttempts));
+    }
 
     // 登记是异步的：刚 setVisible(true) 时 shell 往往还没处理完，隔一会儿再问。
-    // 但只问有限几次 —— 真挂不上时（权限不够）问多少次都是白问。
-    if (!shellHasIcon_ && probeRetries_ < 4 && icon_ && icon_->isVisible()) {
+    if (!shellHasIcon_ && probeRetries_ < kShellProbeMaxAttempts) {
         ++probeRetries_;
-        QTimer::singleShot(250, this, [this]() { probeShell(); });
+        QTimer::singleShot(kShellProbeIntervalMs, this, [this]() { probeShell(); });
+    } else if (!shellHasIcon_) {
+        writeLog(QStringLiteral("托盘探针：%1 次重试后仍未挂上（%2）")
+                     .arg(kShellProbeMaxAttempts)
+                     .arg(reason));
     }
+}
+
+bool TrayController::reprobeShellIcon()
+{
+    if (!icon_ || !icon_->isVisible())
+        return false;
+    if (shellProbeClock_.isValid() && shellProbeClock_.elapsed() < kShellReprobeMinIntervalMs)
+        return shellHasIcon_;
+
+    const bool before = shellHasIcon_;
+    QString reason;
+    shellHasIcon_ = shellKnowsIcon(&reason);
+    shellProbeClock_.start();
+    if (shellHasIcon_)
+        probeRetries_ = kShellProbeMaxAttempts;   // 已确认在，停掉后续自动重试
+
+    if (shellHasIcon_ != before) {
+        writeLog(shellHasIcon_
+                     ? QStringLiteral("托盘探针（重探）：图标现在挂上了")
+                     : QStringLiteral("托盘探针（重探）：图标已不在（%1）").arg(reason));
+    }
+    return shellHasIcon_;
 }
 
 void TrayController::ensureIcon()
@@ -187,10 +267,13 @@ void TrayController::ensureIcon()
         return;
 
     // 没有通知区域就到此为止：留空 icon_，后面所有平台调用自然变成空转。
-    if (!available())
+    if (!available()) {
+        writeLog(QStringLiteral("托盘：isSystemTrayAvailable()=false，不创建图标"));
         return;
+    }
 
     icon_ = new QSystemTrayIcon(this);
+    writeLog(QStringLiteral("托盘：已创建 QSystemTrayIcon"));
 
     menu_ = new QMenu();
     menu_->setObjectName(QStringLiteral("trayMenu"));
@@ -260,6 +343,11 @@ void TrayController::setStatus(TrayStatus status, int peerCount, const QString &
     peer_      = peer;
 
     refreshIcon();
+
+    // 状态更新本来就会走到这里：图标若晚挂上（或外壳重启过），趁这次限频重探修正，
+    // 别等到用户点最小化时才发现 isVisible() 还是假。
+    if (!shellHasIcon_)
+        reprobeShellIcon();
 }
 
 TrayStatus TrayController::status() const
@@ -270,15 +358,6 @@ TrayStatus TrayController::status() const
 int TrayController::peerCount() const
 {
     return peerCount_;
-}
-
-void TrayController::notify(const QString &title, const QString &body)
-{
-    // 图标根本没挂上时不必弹：气泡说的是「去托盘里找我」，而托盘里什么都没有。
-    if (!isVisible())
-        return;
-
-    icon_->showMessage(title, body, QSystemTrayIcon::Information, 6000);
 }
 
 } // namespace lanrdp

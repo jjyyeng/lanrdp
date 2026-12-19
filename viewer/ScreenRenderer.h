@@ -1,11 +1,15 @@
 #pragma once
 
+#include <QElapsedTimer>
 #include <QImage>
 #include <QPoint>
 #include <QRect>
 #include <QSet>
 #include <QSize>
+#include <QTimer>
 #include <QWidget>
+
+#include <functional>
 
 class QDragEnterEvent;
 class QDragLeaveEvent;
@@ -27,6 +31,9 @@ class ScreenRenderer : public QWidget
 
 public:
     explicit ScreenRenderer(QWidget *parent = nullptr);
+
+    // 诊断日志出口（可空）。MainWindow 把它接到应用日志，真机排查长按连发时看。
+    void setLogSink(std::function<void(const QString &)> sink);
 
     void  setFrame(const QImage &frame);
     void  clear();
@@ -145,12 +152,17 @@ private:
     // 返回 true 表示已消费该事件（无论是否真的产生了远程事件）。
     bool handleKeyEvent(QKeyEvent *event, bool pressed);
 
+    // 长按重复：记下当前要连发的复合键并启动起始延迟；stopKeyRepeat 清状态并停表。
+    void beginKeyRepeat(std::uint32_t token, std::uint16_t vk, bool extended);
+    void stopKeyRepeat();
+    void writeLog(const QString &line);
+
     // 本控件坐标 -> 归一化坐标；拿不到（无画面 / 尺寸非法）时不做任何事。
     bool emitMove(const QPoint &widgetPos);
 
     // 远端光标此刻是否真的会画出来（可见 + 有合法形状 + 不是断线灰显）。
     bool remoteCursorDrawable() const;
-    // 输入启用时本地指针：远端光标可画就藏掉本机箭头（避免双指针），否则显示十字。
+    // 输入启用时本地指针：远端光标可画就藏掉本机箭头（避免双指针），否则显示普通箭头。
     void updateLocalCursorShape();
 
     QImage  frame_;
@@ -167,6 +179,16 @@ private:
     // 左右 Ctrl 共用同一个 VK，只按 vk 记会让两个键互相销账。
     QSet<std::uint32_t> pressedKeys_;
     QSet<int> pressedButtons_;  // Qt::MouseButton
+
+    // 长按重复定时器：由控制端自己按固定节奏发重复 KeyDown，不依赖系统 autoRepeat
+    // 事件（各端 / 远程会话 / 键盘设置下是否送、送多快都不一致）。
+    QTimer              repeatTimer_;
+    std::uint32_t       repeatToken_    = 0;      // 0 = 没有在连发
+    std::uint16_t       repeatVk_       = 0;
+    bool                repeatExtended_ = false;
+    int                 repeatSent_     = 0;      // 本轮连发已发了几帧重复 KeyDown
+    QElapsedTimer       repeatElapsed_;           // 本轮从首次按下起算
+    std::function<void(const QString &)> logSink_;
 
     // 最后一次鼠标位置（归一化）。按键 / 滚轮载荷要带上它（注入端不认「当前光标」）。
     // 从没移过鼠标时为 (32768, 32768) = 正中，而不是 (0,0)（左上角）。

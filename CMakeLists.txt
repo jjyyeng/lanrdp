@@ -147,6 +147,9 @@ set(LANRDP_UI_SOURCES
     # 通知区域常驻图标（QSystemTrayIcon）。只在「关闭窗口后继续共享」打开时
     # 才真的创建，关着的时候它只是个不碰平台的状态记录器。
     app/TrayController.cpp
+    # 右下角自绘提示窗（接收完成 / 收进托盘说明）。不依赖系统通知 ——
+    # Win11 上 Shell_NotifyIcon(NIF_INFO) 常静默不显示。
+    app/ToastWindow.cpp
     # 界面外观：深色 palette + 全局 QSS + 悬浮条内务样式（色值的唯一出处）
     ui/Theme.cpp
     # 矢量图标（QPainterPath 按 24 格绘制）：不依赖 qrc / qsvgicon 插件，
@@ -386,6 +389,13 @@ lanrdp_add_test(test_windowstatus
 # 需要 Widgets（QSystemTrayIcon），所以把它的三个依赖源一并列进来。
 lanrdp_add_test(test_traycontroller
     SOURCES tests/test_traycontroller.cpp app/TrayController.cpp ui/Glyph.cpp ui/Theme.cpp
+    LIBS Qt6::Widgets
+    LABELS "ui"
+)
+
+# 自绘提示窗：右下角定位 / 置顶不抢焦点 / 自动消失 / 点击关闭 / 换主题重画。
+lanrdp_add_test(test_toastwindow
+    SOURCES tests/test_toastwindow.cpp app/ToastWindow.cpp ui/Theme.cpp
     LIBS Qt6::Widgets
     LABELS "ui"
 )

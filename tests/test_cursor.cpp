@@ -18,6 +18,9 @@ private slots:
     void decodesMonochromePointerShape();
     void decodesColorAndMaskedPointerShapes();
     void decodeDxgiPointerShapeRejectsMalformedInput();
+    void resolvesPointerUpdateKeepingHiddenCursorInsideMonitor();
+    void pointerFallbackSubtractsHotspotForTopLeft();
+    void hiddenPointerOutsideMonitorStaysInvisible();
     void remoteCursorRectMapsNormalizedGeometry();
     void rendererRemoteCursorLifecycleAndLocalCursor();
     void rendererDrawsRemoteCursorAtPosition();
@@ -189,6 +192,80 @@ void TestCursor::decodeDxgiPointerShapeRejectsMalformedInput()
     QVERIFY(lanrdp::decodeDxgiPointerShape(2, 300, 1, 1200, QByteArray(1200, '\0')).isNull());
 }
 
+void TestCursor::resolvesPointerUpdateKeepingHiddenCursorInsideMonitor()
+{
+    // 被抓显示器在屏幕上的矩形 (100,50 200x100)。
+    const QRect monitor(100, 50, 200, 100);
+
+    // DXGI 报可见：用它的坐标（相对输出左上角），GetCursorPos 不参与。
+    const lanrdp::PointerUpdate shown =
+        lanrdp::resolvePointerUpdate(true, 100, 50, false, 0, 0, monitor, 200, 100);
+    QVERIFY(shown.visible);
+    QCOMPARE(shown.nx, quint16(32768));
+    QCOMPARE(shown.ny, quint16(32768));
+
+    // DXGI 报不可见（Windows「打字时隐藏指针」），但真实光标仍在本屏内 ⇒ 保持可见。
+    const lanrdp::PointerUpdate typing =
+        lanrdp::resolvePointerUpdate(false, 0, 0, true, 200, 100, monitor, 200, 100);
+    QVERIFY(typing.visible);
+    QCOMPARE(typing.nx, quint16(32768));
+    QCOMPARE(typing.ny, quint16(32768));
+
+    // 本屏左上角 / 右下角边界都算屏内。
+    const lanrdp::PointerUpdate topLeft =
+        lanrdp::resolvePointerUpdate(false, 0, 0, true, 100, 50, monitor, 200, 100);
+    QVERIFY(topLeft.visible);
+    QCOMPARE(topLeft.nx, quint16(0));
+    QCOMPARE(topLeft.ny, quint16(0));
+    const lanrdp::PointerUpdate bottomRight =
+        lanrdp::resolvePointerUpdate(false, 0, 0, true, 299, 149, monitor, 200, 100);
+    QVERIFY(bottomRight.visible);
+    QCOMPARE(bottomRight.nx, quint16(65207));
+    QCOMPARE(bottomRight.ny, quint16(64880));
+}
+
+void TestCursor::pointerFallbackSubtractsHotspotForTopLeft()
+{
+    const QRect monitor(100, 50, 200, 100);
+
+    // GetCursorPos 给的是热点位置；协议传的是形状左上角 ⇒ 回报位置要减热点。
+    // 光标点 (200,100) 在显示器内 local=(100,50)，热点 (4,8) ⇒ 左上角 local=(96,42)。
+    const lanrdp::PointerUpdate fallback =
+        lanrdp::resolvePointerUpdate(false, 0, 0, true, 200, 100, monitor, 200, 100, 4, 8);
+    QVERIFY(fallback.visible);
+    QCOMPARE(fallback.nx, quint16(31457));
+    QCOMPARE(fallback.ny, quint16(27525));
+
+    // DXGI 直接给的坐标已经是左上角：热点参数不参与。
+    const lanrdp::PointerUpdate dxgi =
+        lanrdp::resolvePointerUpdate(true, 96, 42, false, 0, 0, monitor, 200, 100, 4, 8);
+    QVERIFY(dxgi.visible);
+    QCOMPARE(dxgi.nx, fallback.nx);
+    QCOMPARE(dxgi.ny, fallback.ny);
+
+    // 光标点贴着本屏左上角：左上角会探出屏外（负值），仍算可见并钳到 0/0。
+    const lanrdp::PointerUpdate edge =
+        lanrdp::resolvePointerUpdate(false, 0, 0, true, 100, 50, monitor, 200, 100, 4, 8);
+    QVERIFY(edge.visible);
+    QCOMPARE(edge.nx, quint16(0));
+    QCOMPARE(edge.ny, quint16(0));
+}
+
+void TestCursor::hiddenPointerOutsideMonitorStaysInvisible()
+{
+    const QRect monitor(100, 50, 200, 100);
+
+    // 真实光标移出本屏（多屏的相邻屏）⇒ 回报不可见。
+    QVERIFY(!lanrdp::resolvePointerUpdate(false, 0, 0, true, 99, 100, monitor, 200, 100).visible);
+    QVERIFY(!lanrdp::resolvePointerUpdate(false, 0, 0, true, 300, 100, monitor, 200, 100).visible);
+    QVERIFY(!lanrdp::resolvePointerUpdate(false, 0, 0, true, 200, 49, monitor, 200, 100).visible);
+    QVERIFY(!lanrdp::resolvePointerUpdate(false, 0, 0, true, 200, 150, monitor, 200, 100).visible);
+
+    // 拿不到真实位置时不敢猜可见（保守回报不可见）。
+    QVERIFY(!lanrdp::resolvePointerUpdate(false, 0, 0, false, 200, 100, monitor, 200, 100).visible);
+    QVERIFY(!lanrdp::resolvePointerUpdate(false, 0, 0, true, 200, 100, monitor, 0, 100).visible);
+}
+
 void TestCursor::remoteCursorRectMapsNormalizedGeometry()
 {
     const QRect target(10, 20, 100, 100);
@@ -215,34 +292,34 @@ void TestCursor::rendererRemoteCursorLifecycleAndLocalCursor()
     renderer.setFrame(frame);
     renderer.resize(100, 100);
     renderer.setInputEnabled(true);
-    QCOMPARE(renderer.cursor().shape(), Qt::CrossCursor);   // 没远端光标时保留本机十字
+    QCOMPARE(renderer.cursor().shape(), Qt::ArrowCursor);   // 没远端光标时用普通箭头（不是十字）
 
     QImage shape(8, 8, QImage::Format_ARGB32_Premultiplied);
     shape.fill(qRgba(255, 0, 0, 255));
     renderer.setRemoteCursorShape(shape, 6554, 6554);
     QVERIFY(!renderer.remoteCursorVisible());
-    QCOMPARE(renderer.cursor().shape(), Qt::CrossCursor);
+    QCOMPARE(renderer.cursor().shape(), Qt::ArrowCursor);
 
     renderer.setRemoteCursorPos(true, 32768, 32768);
     QVERIFY(renderer.remoteCursorVisible());
     QCOMPARE(renderer.cursor().shape(), Qt::BlankCursor);   // 远端光标可见 -> 藏掉本机箭头
 
-    // 远端隐藏（文本输入 caret 等）-> 本机十字回来
+    // 远端隐藏（移出被抓屏等）-> 本机普通箭头回来，不是十字
     renderer.setRemoteCursorPos(false, 32768, 32768);
     QVERIFY(!renderer.remoteCursorVisible());
-    QCOMPARE(renderer.cursor().shape(), Qt::CrossCursor);
+    QCOMPARE(renderer.cursor().shape(), Qt::ArrowCursor);
 
     // 断线灰显期间即使可见状态残留也不画远端光标
     renderer.setRemoteCursorPos(true, 32768, 32768);
     renderer.setStale(true);
-    QCOMPARE(renderer.cursor().shape(), Qt::CrossCursor);
+    QCOMPARE(renderer.cursor().shape(), Qt::ArrowCursor);
     renderer.setStale(false);
     QCOMPARE(renderer.cursor().shape(), Qt::BlankCursor);
 
     // 连接拆除 / 清帧：光标状态一起复位
     renderer.resetRemoteCursor();
     QVERIFY(!renderer.remoteCursorVisible());
-    QCOMPARE(renderer.cursor().shape(), Qt::CrossCursor);
+    QCOMPARE(renderer.cursor().shape(), Qt::ArrowCursor);
     renderer.setRemoteCursorPos(true, 1, 2);
     renderer.setRemoteCursorShape(shape, 6554, 6554);
     renderer.clear();

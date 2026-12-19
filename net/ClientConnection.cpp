@@ -605,12 +605,18 @@ void ClientConnection::handleFrame(const Frame &frame)
         return;
     }
     if (type == static_cast<std::uint8_t>(FrameType::TokenRelease)) {
-        // 被控端收回输入权 —— 机主点了【收回输入权】，或持有者空闲超时被自动让出。
-        // 已知取舍：客户端分不清「被抢占」与「被锁定」，统一显示「等待中」。
+        // 两种来源都会到这里：
+        //  1) 本端正持着操作权 —— 被控端收回（机主收回 / 遮挡锁定 / 空闲自动让出）；
+        //  2) 本端没持操作权、但有一笔申请在途 —— 被控端拒绝了这笔申请（已锁定，
+        //     或已有其他控制端持有）。协议里的 TokenRelease 不带原因，控制端分不出
+        //     是哪种拒绝；不给提示的话用户只看到操作没反应，原因全在被控端日志里。
         if (hasToken_) {
             hasToken_ = false;
             emit tokenChanged(false);
             emit logMessage(QStringLiteral("操作权已被对方收回（机主收回或空闲自动让出）"));
+        } else if (tokenRequested_) {
+            emit logMessage(QStringLiteral("操作权申请被拒：对方已锁定操作，或正有其他人操作"));
+            emit tokenRequestRejected();
         }
         tokenRequested_ = false;
         // 无论「被收回」还是「申请被拒」，都先冷却一小段：否则紧接着的每个按键 /

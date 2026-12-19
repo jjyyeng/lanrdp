@@ -46,6 +46,11 @@ private slots:
     void releaseAfterNumLockToggleStillReleases();
     // 未映射键（vk == 0）：首次按下冒泡给上层，长按重复也必须冒泡 —— 否则同一次按键前后不一致
     void unmappedKeyAutoRepeatBubblesLikeFirstPress();
+    // 长按重复：按下等 500 ms 后由本控件定时器持续发重复 KeyDown，松开 / 补发抬起即停
+    void holdingKeyRepeatsUntilReleased();
+    // Windows 自动重复会先补发 isAutoRepeat 的 KeyRelease：不得当成松手掐断连发
+    void autoRepeatReleaseDoesNotStopKeyRepeat();
+    void disablingInputStopsKeyRepeat();
     // 左右 Ctrl 共用 VK 0x11：靠扩展位分开记账，否则松开一个会把另一个也当成松开
     void leftAndRightCtrlDoNotInterfere();
     // 右侧修饰键必须带上扩展位发出去（否则被控端收到的是左边那个）
@@ -301,12 +306,119 @@ void TestRenderer::unmappedKeyAutoRepeatBubblesLikeFirstPress()
 
     // 未映射键没有 VK 可发，全程不该产生任何远程按键
     QCOMPARE(keys.count(), 0);
+}
 
-    // 对照组：已映射的键长按**要**被吞掉（远端由被控端系统自己产生重复）
-    QKeyEvent mapped(QEvent::KeyPress, Qt::Key_A, Qt::NoModifier, QString(), true);
-    QCoreApplication::sendEvent(&renderer, &mapped);
-    QVERIFY2(mapped.isAccepted(), "已映射键的长按重复应当就地吞掉");
+// 长按重复：按下后等起始延迟（500 ms），之后由本控件自己的定时器按 ~33 ms 间隔
+// 连发重复 KeyDown，直到抬起。不依赖系统 autoRepeat 事件（各端 / 键盘设置下
+// 是否送达、多快都不一致），所以系统 autoRepeat 按下事件一律吞掉不转发。
+void TestRenderer::holdingKeyRepeatsUntilReleased()
+{
+    lanrdp::ScreenRenderer renderer;
+    primeRenderer(renderer);
+
+    QSignalSpy keys(&renderer, &lanrdp::ScreenRenderer::keyChanged);
+
+    // 没见过按下就来的系统重复：不凭空造连发（事件仍就地吞掉）
+    QKeyEvent stray(QEvent::KeyPress, Qt::Key_A, Qt::NoModifier, QString(), true);
+    QCoreApplication::sendEvent(&renderer, &stray);
+    QVERIFY2(stray.isAccepted(), "已映射键的重复按下不该冒泡给上层");
     QCOMPARE(keys.count(), 0);
+
+    // 首次按下：立刻只发一次，起始延迟内不连发
+    QKeyEvent press(QEvent::KeyPress, Qt::Key_A, Qt::NoModifier);
+    QCoreApplication::sendEvent(&renderer, &press);
+    QCOMPARE(keys.count(), 1);
+    QCOMPARE(keys.at(0).at(1).toBool(), true);
+
+    // 系统 autoRepeat 事件不直接转发（连发由定时器统一产生，避免双倍速率）
+    QKeyEvent repeat(QEvent::KeyPress, Qt::Key_A, Qt::NoModifier, QString(), true);
+    QCoreApplication::sendEvent(&renderer, &repeat);
+    QCOMPARE(keys.count(), 1);
+
+    QTest::qWait(300);
+    QCOMPARE(keys.count(), 1);
+
+    // 过了起始延迟后持续连发，且每一帧都是 KeyDown（不是抬起）
+    QTRY_VERIFY_WITH_TIMEOUT(keys.count() >= 2, 1200);
+    const int afterFirstRepeat = keys.count();
+    QTRY_VERIFY_WITH_TIMEOUT(keys.count() >= afterFirstRepeat + 3, 600);
+    for (int i = 1; i < keys.count(); ++i) {
+        QCOMPARE(keys.at(i).at(0).toInt(), 0x41);
+        QCOMPARE(keys.at(i).at(1).toBool(), true);
+    }
+
+    // 松开：发抬起后立即停，不再连发
+    QKeyEvent release(QEvent::KeyRelease, Qt::Key_A, Qt::NoModifier);
+    QCoreApplication::sendEvent(&renderer, &release);
+    QCOMPARE(keys.last().at(1).toBool(), false);
+    const int atRelease = keys.count();
+    QTest::qWait(150);
+    QCOMPARE(keys.count(), atRelease);
+
+    // 松开后再来系统重复：不发
+    QCoreApplication::sendEvent(&renderer, &repeat);
+    QCOMPARE(keys.count(), atRelease);
+}
+
+// 症状：真机长按只出 2 个字符（初始 + 500 ms 定时器首次重复一次就停）。
+// Windows 桌面版 Qt 的自动重复会先补发 isAutoRepeat 的 KeyRelease 再发 KeyPress，
+// 前者曾被当成真松手：销账、补发 KeyUp、停表，整轮长按恰好停在 ~510 ms。
+void TestRenderer::autoRepeatReleaseDoesNotStopKeyRepeat()
+{
+    lanrdp::ScreenRenderer renderer;
+    primeRenderer(renderer);
+
+    QSignalSpy keys(&renderer, &lanrdp::ScreenRenderer::keyChanged);
+
+    QKeyEvent press(QEvent::KeyPress, Qt::Key_1, Qt::NoModifier);
+    QCoreApplication::sendEvent(&renderer, &press);
+    QCOMPARE(keys.count(), 1);
+
+    QKeyEvent repeatRelease(QEvent::KeyRelease, Qt::Key_1, Qt::NoModifier, QString(), true);
+    QVERIFY2(repeatRelease.isAutoRepeat(), "构造出来的应当是 autoRepeat 抬起");
+    QCoreApplication::sendEvent(&renderer, &repeatRelease);
+    QKeyEvent repeatPress(QEvent::KeyPress, Qt::Key_1, Qt::NoModifier, QString(), true);
+    QCoreApplication::sendEvent(&renderer, &repeatPress);
+
+    // 自动重复的抬起不得销账 / 发 KeyUp，后续定时连发必须继续
+    QCOMPARE(keys.count(), 1);
+    QTRY_VERIFY_WITH_TIMEOUT(keys.count() >= 5, 1500);
+    const int afterRepeat = keys.count();
+    QTRY_VERIFY_WITH_TIMEOUT(keys.count() >= afterRepeat + 2, 500);
+    for (int i = 1; i < keys.count(); ++i) {
+        QCOMPARE(keys.at(i).at(0).toInt(), 0x31);
+        QCOMPARE(keys.at(i).at(1).toBool(), true);
+    }
+
+    // 真正的松手仍停表，且补发唯一一次 KeyUp
+    QKeyEvent release(QEvent::KeyRelease, Qt::Key_1, Qt::NoModifier);
+    QCoreApplication::sendEvent(&renderer, &release);
+    QCOMPARE(keys.last().at(0).toInt(), 0x31);
+    QCOMPARE(keys.last().at(1).toBool(), false);
+    const int atRelease = keys.count();
+    QTest::qWait(150);
+    QCOMPARE(keys.count(), atRelease);
+}
+
+// 按住期间关掉键鼠开关（补发抬起）必须同时停掉连发定时器 —— 否则关掉开关后
+// 远端还会一直收到 KeyDown。
+void TestRenderer::disablingInputStopsKeyRepeat()
+{
+    lanrdp::ScreenRenderer renderer;
+    primeRenderer(renderer);
+
+    QSignalSpy keys(&renderer, &lanrdp::ScreenRenderer::keyChanged);
+
+    QKeyEvent press(QEvent::KeyPress, Qt::Key_B, Qt::NoModifier);
+    QCoreApplication::sendEvent(&renderer, &press);
+    QTRY_VERIFY_WITH_TIMEOUT(keys.count() >= 2, 1200);   // 等第一次连发
+
+    renderer.setInputEnabled(false);   // 内部补发 KeyUp 并停表
+    QCOMPARE(keys.last().at(0).toInt(), 0x42);
+    QCOMPARE(keys.last().at(1).toBool(), false);
+    const int atDisable = keys.count();
+    QTest::qWait(200);
+    QCOMPARE(keys.count(), atDisable);
 }
 
 void TestRenderer::releaseAllPressedIsIdempotent()

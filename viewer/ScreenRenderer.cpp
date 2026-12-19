@@ -63,6 +63,10 @@ int alternateVk(int vk)
 
 } // namespace
 
+// 长按重复：起始延迟（按住多久开始连发）与连发间隔（约 30 次/秒）。
+constexpr int kKeyRepeatDelayMs    = 500;
+constexpr int kKeyRepeatIntervalMs = 33;
+
 ScreenRenderer::ScreenRenderer(QWidget *parent)
     : QWidget(parent)
 {
@@ -78,6 +82,69 @@ ScreenRenderer::ScreenRenderer(QWidget *parent)
 
     // 接受本地文件拖拽：拖到画面区即发送。
     setAcceptDrops(true);
+
+    // 长按重复：先单发等起始延迟，之后改为周期连发（见 handleKeyEvent）。
+    repeatTimer_.setSingleShot(true);
+    connect(&repeatTimer_, &QTimer::timeout, this, [this]() {
+        if (repeatToken_ == 0 || !pressedKeys_.contains(repeatToken_)) {
+            stopKeyRepeat();
+            return;
+        }
+        if (repeatSent_ == 0) {
+            writeLog(QStringLiteral("长按连发：开始 vk=0x%1 ext=%2，间隔 %3 ms")
+                         .arg(repeatVk_, 0, 16)
+                         .arg(repeatExtended_ ? 1 : 0)
+                         .arg(kKeyRepeatIntervalMs));
+        }
+        ++repeatSent_;
+        emit keyChanged(static_cast<int>(repeatVk_), true, repeatExtended_);
+        repeatTimer_.setSingleShot(false);
+        repeatTimer_.setInterval(kKeyRepeatIntervalMs);
+        repeatTimer_.start();
+    });
+}
+
+void ScreenRenderer::setLogSink(std::function<void(const QString &)> sink)
+{
+    logSink_ = std::move(sink);
+}
+
+void ScreenRenderer::writeLog(const QString &line)
+{
+    if (logSink_)
+        logSink_(line);
+}
+
+void ScreenRenderer::beginKeyRepeat(std::uint32_t token, std::uint16_t vk, bool extended)
+{
+    repeatToken_    = token;
+    repeatVk_       = vk;
+    repeatExtended_ = extended;
+    repeatSent_     = 0;
+    repeatElapsed_.start();
+    repeatTimer_.setSingleShot(true);
+    repeatTimer_.setInterval(kKeyRepeatDelayMs);
+    repeatTimer_.start();
+    writeLog(QStringLiteral("长按：按下 vk=0x%1 ext=%2，%3 ms 后开始连发")
+                 .arg(vk, 0, 16)
+                 .arg(extended ? 1 : 0)
+                 .arg(kKeyRepeatDelayMs));
+}
+
+void ScreenRenderer::stopKeyRepeat()
+{
+    if (repeatToken_ != 0) {
+        writeLog(QStringLiteral("长按：停止 vk=0x%1，连发 %2 次，持续 %3 ms")
+                     .arg(repeatVk_, 0, 16)
+                     .arg(repeatSent_)
+                     .arg(repeatElapsed_.isValid() ? repeatElapsed_.elapsed() : 0));
+    }
+    repeatTimer_.stop();
+    repeatToken_    = 0;
+    repeatVk_       = 0;
+    repeatExtended_ = false;
+    repeatSent_     = 0;
+    repeatElapsed_.invalidate();
 }
 
 void ScreenRenderer::setFrame(const QImage &frame)
@@ -141,6 +208,7 @@ void ScreenRenderer::releaseAllPressed()
 
     const QSet<std::uint32_t> keys = pressedKeys_;
     pressedKeys_.clear();
+    stopKeyRepeat();
     for (const std::uint32_t token : keys)
         emit keyChanged(static_cast<int>(pressedKeyVk(token)), false, pressedKeyIsExtended(token));
 }
@@ -182,7 +250,7 @@ void ScreenRenderer::updateLocalCursorShape()
     if (remoteCursorDrawable())
         setCursor(Qt::BlankCursor);
     else
-        setCursor(Qt::CrossCursor);
+        setCursor(Qt::ArrowCursor);   // 远端光标可画时藏本机，否则用普通箭头（不用十字）
 }
 
 void ScreenRenderer::setRemoteCursorPos(bool visible, quint16 nx, quint16 ny)
@@ -501,6 +569,12 @@ void ScreenRenderer::wheelEvent(QWheelEvent *event)
 
 bool ScreenRenderer::handleKeyEvent(QKeyEvent *event, bool pressed)
 {
+    // Windows 桌面版 Qt 在系统自动重复时，会在每个重复 KeyPress 之前补发一个
+    // isAutoRepeat() 的 KeyRelease（不是真的松手）。必须在这里吞掉：否则系统重复
+    // 一启动（约 500 ms）就会销掉按键并停掉连发，表现为长按只出 2 个字符。
+    if (!pressed && event->isAutoRepeat())
+        return true;
+
     // ⚠️ 抬起（pressed == false）**不受开关门控**：关掉开关后用户松手，
     // 这个抬起仍要发出去，否则远端那个键永久按下。
     // 判据用「这个键是不是我们记着按下的」—— 没记过的抬起没必要发（也免得凭空造事件）。
@@ -514,6 +588,8 @@ bool ScreenRenderer::handleKeyEvent(QKeyEvent *event, bool pressed)
     if (!pressed) {
         if (vk != 0 && pressedKeys_.contains(token)) {
             pressedKeys_.remove(token);
+            if (token == repeatToken_)
+                stopKeyRepeat();
             emit keyChanged(static_cast<int>(vk), false, map.extended);
             return true;
         }
@@ -530,6 +606,8 @@ bool ScreenRenderer::handleKeyEvent(QKeyEvent *event, bool pressed)
                 if (pressedKeyVk(token0) != static_cast<std::uint16_t>(alt))
                     continue;
                 pressedKeys_.remove(token0);
+                if (token0 == repeatToken_)
+                    stopKeyRepeat();
                 emit keyChanged(alt, false, pressedKeyIsExtended(token0));
                 return true;
             }
@@ -547,12 +625,15 @@ bool ScreenRenderer::handleKeyEvent(QKeyEvent *event, bool pressed)
     if (vk == 0)
         return false;
 
-    // 长按产生的重复按键由被控端系统自行产生，这里只转发首次按下，避免重复注入
+    // 系统 autoRepeat 按下：吞掉，不再直接转发 —— 连发统一由本控件的重复定时器
+    // 驱动（不依赖系统是否送 autoRepeat 事件、速率也不随控制端键盘设置漂移；
+    // 同时转发会和定时器叠成双倍）。
     if (event->isAutoRepeat())
         return true;
 
     pressedKeys_.insert(token);
     emit keyChanged(static_cast<int>(vk), true, map.extended);
+    beginKeyRepeat(token, vk, map.extended);
     return true;
 }
 

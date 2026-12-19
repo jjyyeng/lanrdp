@@ -1,9 +1,12 @@
 #pragma once
 
+#include <QElapsedTimer>
 #include <QIcon>
 #include <QObject>
 #include <QPixmap>
 #include <QString>
+
+#include <functional>
 
 class QAction;
 class QMenu;
@@ -36,6 +39,9 @@ public:
     explicit TrayController(QObject *parent = nullptr);
     ~TrayController() override;
 
+    // 诊断日志出口（可空）。MainWindow 接到应用日志，真机排查托盘图标是否挂上。
+    void setLogSink(std::function<void(const QString &)> sink);
+
     // 这台机器有没有通知区域。qoffscreen 平台下恒为 false。
     static bool available();
 
@@ -55,9 +61,6 @@ public:
     TrayStatus status() const;
     int        peerCount() const;
 
-    // 短暂气泡提示。不可见时什么也不做。
-    void notify(const QString &title, const QString &body);
-
     // 按当前界面语言重设菜单项文字与悬停提示。语言切换时由 MainWindow 调用 ——
     // 托盘菜单是 QMenu + QAction，收不到 QEvent::LanguageChange（它不是控件）。
     void refreshTexts();
@@ -76,11 +79,15 @@ signals:
 private:
     void ensureIcon();
     void refreshIcon();
+    void writeLog(const QString &line);
 
     // 向 shell 求证图标在不在，并把结果记进 shellHasIcon_。
-    // 登记是异步的，所以第一次问不到就隔一会儿再问几次。
+    // 登记是异步的，所以第一次问不到就隔一会儿再问，窗口放宽到约 5 s。
     void probeShell();
-    static bool shellKnowsIcon();
+    // 限频地同步重探一次（setStatus 用），让晚挂上 / 重启外壳后的图标能把
+    // shellHasIcon_ 从假修正回来。
+    bool reprobeShellIcon();
+    static bool shellKnowsIcon(QString *reason = nullptr);
 
     QSystemTrayIcon *icon_ = nullptr;
     QMenu           *menu_ = nullptr;
@@ -95,6 +102,8 @@ private:
     // shell 是否认得这个图标。QSystemTrayIcon 自己说不准，只能另外问。
     bool shellHasIcon_ = false;
     int  probeRetries_ = 0;
+    QElapsedTimer shellProbeClock_;   // 上次求证时刻（重探限频用）
+    std::function<void(const QString &)> logSink_;
 };
 
 // 悬停提示的文案。与窗口标题同口径 —— 只有一个连接时点名道姓，多个时报数，

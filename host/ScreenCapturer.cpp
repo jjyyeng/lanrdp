@@ -292,6 +292,34 @@ QImage decodeDxgiPointerShape(quint32 type, quint32 width, quint32 height, quint
     return image;
 }
 
+PointerUpdate resolvePointerUpdate(bool dxgiVisible, int dxgiX, int dxgiY,
+                                   bool screenPosValid, int screenX, int screenY,
+                                   const QRect &monitorRect, int width, int height,
+                                   int hotspotX, int hotspotY)
+{
+    PointerUpdate update;
+    if (dxgiVisible) {
+        update.visible = true;
+        update.nx      = normalizeCursorAxis(dxgiX, width);
+        update.ny      = normalizeCursorAxis(dxgiY, height);
+        return update;
+    }
+    // Visible=false：DXGI 的 Position 不可用，查真实光标位置。仍在被抓屏内
+    // （被系统「打字时隐藏指针」等隐藏）就保持可见 —— 否则每次键入瞬间控制端
+    // 的远端光标都会消失、退回本机指针。只有真的移出本屏才回报不可见。
+    if (!screenPosValid || width <= 0 || height <= 0)
+        return update;
+    const int localX = screenX - monitorRect.left();
+    const int localY = screenY - monitorRect.top();
+    if (localX < 0 || localX >= width || localY < 0 || localY >= height)
+        return update;
+    update.visible = true;
+    // 协议的位置是形状左上角；GetCursorPos 给的是热点，要减去热点（可为负，被钳到 0）。
+    update.nx      = normalizeCursorAxis(localX - hotspotX, width);
+    update.ny      = normalizeCursorAxis(localY - hotspotY, height);
+    return update;
+}
+
 QVector<MonitorInfo> ScreenCapturer::enumerateOutputs()
 {
     QVector<MonitorInfo> monitors;
@@ -515,6 +543,8 @@ void ScreenCapturer::shutdown()
     cursorShapeSet_ = false;
     cursorShapeRev_ = 0;
     cursorShape_    = CursorShape();
+    cursorHotX_     = 0;
+    cursorHotY_     = 0;
 }
 
 // 拿到一帧的 BGRA 纹理（已通过格式校验）。成功时调用方必须：
@@ -562,12 +592,33 @@ CaptureStatus ScreenCapturer::acquireTexture(int timeoutMs, QString *error,
     //   无脑采信会让光标在静止时跳到左上角，所以状态持久化在本对象里。
     // · PointerShapeBufferSize > 0 才代表形状变了；但刚建立复制会话时形状可能
     //   晚几帧才给出来 —— 没拿到形状前每帧主动探一次（失败不致命，下一帧再试）。
+    POINT screenPoint{};
+    const bool haveScreenPos = ::GetCursorPos(&screenPoint) != FALSE;
     if (info.LastMouseUpdateTime.QuadPart != 0) {
-        cursorValid_   = true;
-        cursorVisible_ = info.PointerPosition.Visible != FALSE;
-        const POINT pt = info.PointerPosition.Position;
-        cursorNx_      = normalizeCursorAxis(pt.x, width_);
-        cursorNy_      = normalizeCursorAxis(pt.y, height_);
+        cursorValid_ = true;
+        const PointerUpdate update = resolvePointerUpdate(
+            info.PointerPosition.Visible != FALSE,
+            static_cast<int>(info.PointerPosition.Position.x),
+            static_cast<int>(info.PointerPosition.Position.y),
+            haveScreenPos, static_cast<int>(screenPoint.x), static_cast<int>(screenPoint.y),
+            monitorRect_, width_, height_, cursorHotX_, cursorHotY_);
+        cursorVisible_ = update.visible;
+        if (update.visible) {
+            cursorNx_ = update.nx;
+            cursorNy_ = update.ny;
+        }
+    } else if (cursorValid_ && haveScreenPos) {
+        // 画面帧没带 DXGI 指针更新：拖动窗口时系统 / 驱动常把指针直接合成进桌面画面，
+        // 不再单独给指针更新；若一直等更新，控制端光标会停在按下的位置（残影），
+        // 而画面里的指针已随窗口走了。这里用系统光标位置刷新，保证两处一致。
+        const PointerUpdate update = resolvePointerUpdate(
+            false, 0, 0, true, static_cast<int>(screenPoint.x), static_cast<int>(screenPoint.y),
+            monitorRect_, width_, height_, cursorHotX_, cursorHotY_);
+        cursorVisible_ = update.visible;
+        if (update.visible) {
+            cursorNx_ = update.nx;
+            cursorNy_ = update.ny;
+        }
     }
     if (info.PointerShapeBufferSize > 0 || !cursorShapeSet_) {
         UINT bufferSize = info.PointerShapeBufferSize > 0 ? info.PointerShapeBufferSize : 64u * 1024u;
@@ -587,6 +638,8 @@ CaptureStatus ScreenCapturer::acquireTexture(int timeoutMs, QString *error,
                 shapeInfo.Type, shapeInfo.Width, shapeInfo.Height, shapeInfo.Pitch,
                 QByteArray(reinterpret_cast<const char *>(buffer.data()), qsizetype(shapeBytes)));
             if (!decoded.isNull()) {
+                cursorHotX_ = static_cast<int>(shapeInfo.HotSpot.x);
+                cursorHotY_ = static_cast<int>(shapeInfo.HotSpot.y);
                 CursorShape shape;
                 shape.width  = static_cast<quint16>(decoded.width());
                 shape.height = static_cast<quint16>(decoded.height());

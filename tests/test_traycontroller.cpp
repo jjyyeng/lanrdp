@@ -52,7 +52,6 @@ private slots:
     void visibilityFollowsThePlatformNotTheRequest();
     void repeatedRequestsKeepTryingWithoutATray();
     void hidingClearsTheVisibilityClaim();
-    void notifyIsHarmlessWithoutATray();
 };
 
 void TestTrayController::toolTipWaitsWhenNobodyConnected()
@@ -161,14 +160,6 @@ void TestTrayController::hidingClearsTheVisibilityClaim()
 
     // 藏起来之后必须立刻不再声称「看得见」：上层拿这个值判断能不能把窗口收走，
     // 残留一次 true 就等于放行一次无路可回的隐藏。
-    QVERIFY(!tray.isVisible());
-}
-
-void TestTrayController::notifyIsHarmlessWithoutATray()
-{
-    lanrdp::TrayController tray;
-    tray.setVisible(true);
-    tray.notify(QStringLiteral("标题"), QStringLiteral("正文"));
     QVERIFY(!tray.isVisible());
 }
 
