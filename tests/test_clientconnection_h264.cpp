@@ -446,7 +446,7 @@ void TestClientConnectionH264::cachesScreenListFromHost()
     QCOMPARE(cached.currentScreen()->x, qint32(-1920));
 }
 
-// 选屏 = 往对端发一次 SCREEN_SELECT。未就绪时必须拒发（不能对着空气发请求）。
+// 选屏 = 往对端发一次 SCREEN_SELECT（M-3 起须持操作权）。未就绪时必须拒发（不能对着空气发请求）。
 void TestClientConnectionH264::selectScreenSendsRequest()
 {
     E2E e2e;
@@ -463,6 +463,17 @@ void TestClientConnectionH264::selectScreenSendsRequest()
                          if (auto idx = lanrdp::decodeScreenSelect(f.payload))
                              selected.append(*idx);
                      });
+
+    // 选屏要持操作权：未持有时本地拦下（只申请、不发帧），不发必然被拒的请求。
+    QVERIFY(!e2e.client.hasToken());
+    QVERIFY2(!e2e.client.selectScreen(1), "未持操作权时不该声称已发出选屏请求");
+    QTest::qWait(100);
+    QVERIFY2(selected.isEmpty(), "未持操作权时不该有 SCREEN_SELECT 发到对端");
+
+    lanrdp::Frame grant;
+    grant.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenGrant);
+    srv->sendFrame(grant);
+    QTRY_VERIFY_WITH_TIMEOUT(e2e.client.hasToken(), 5000);
 
     QVERIFY(e2e.client.selectScreen(1));
     QTRY_VERIFY_WITH_TIMEOUT(!selected.isEmpty(), 5000);

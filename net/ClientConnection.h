@@ -266,6 +266,10 @@ signals:
     // 屏列表变了（含着「当前在看哪块」的变化）。界面按它决定条上那项显不显示、
     // 勾在哪一条 —— 不做本地推测，一律以这一份为准。
     void screenListChanged(const lanrdp::ScreenList &list);
+    // 已发出的选屏请求没被采纳（回来的屏列表 current 不是请求的那块）。
+    // 服务端拒绝（未持操作权 / 那块屏已不可用）只回新列表不带原因，
+    // 由「请求 → 对账」在本地补一条可见提示。
+    void screenSelectRejected();
     void connectionLost();                      // 连接断开 → 上层复位界面
     void inputSent(int kind);                   // 成功发出一帧输入
     // 文件通道就绪 / 断开（协议 v9）。文件通道断开**不**触发 connectionLost，
@@ -365,6 +369,7 @@ private:
     AudioFormat audioFormat_;               // 最近一次的音频格式（见 hasAudioFormat）
     bool        hasScreenList_   = false;   // 是否已收到过屏列表（重连即清空）
     ScreenList  screenList_;                // 最近一次的屏列表 + 当前那块
+    int         pendingScreenSelect_ = -1;  // 已发出、等下一份屏列表对账的选屏请求（-1 = 无）
     QSize displayBudget_;                   // 解码输出尺寸上限框（由窗口下发）
 
     QString lastHost_;

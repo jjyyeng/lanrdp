@@ -302,6 +302,7 @@ void ClientConnection::teardown()
     // 否则条上【屏幕】会拿上一台的列表去显示（数量对不上时直接崩在越界上）。
     hasScreenList_ = false;
     screenList_    = lanrdp::ScreenList();
+    pendingScreenSelect_ = -1;
 
     // 远程光标叠层属于「这条连接的那台机器」，断连即收起（位置 / 形状都不该留着）。
     emit cursorReset();
@@ -545,10 +546,19 @@ bool ClientConnection::selectScreen(int index)
     if (index < 0 || index >= kMaxScreens)
         return false;
 
+    // 选屏改的是被控端全局状态（所有人的画面一起切走），和输入 / 剪贴板
+    // 一样要持操作权。本地先拦：不发必然被拒的帧，并顺手申请（点画面取权同一体验）。
+    if (!hasToken_) {
+        requestToken();
+        emit logMessage(QStringLiteral("切换屏幕需要操作权：已申请，取得后再选"));
+        return false;
+    }
+
     const QByteArray payload = encodeScreenSelect(static_cast<quint8>(index));
     if (payload.isEmpty())
         return false;
 
+    pendingScreenSelect_ = index;
     session_->sendFrame(static_cast<std::uint8_t>(FrameType::ScreenSelect), payload);
     emit logMessage(QStringLiteral("请求切换到第 %1 块屏").arg(index + 1));
     return true;
@@ -895,6 +905,17 @@ void ClientConnection::handleFrame(const Frame &frame)
             return;
         screenList_    = *list;
         hasScreenList_ = true;
+        // 选屏请求的答复就是下一份屏列表：current 落到请求的那块 = 已生效；
+        // 没落到 ⇒ 被拒（最常见是操作权刚好被收回；也可能那块屏已不可用）。
+        if (pendingScreenSelect_ >= 0) {
+            const int wanted = pendingScreenSelect_;
+            pendingScreenSelect_ = -1;
+            if (wanted >= screenList_.screens.size()
+                || int(screenList_.current) != wanted) {
+                emit logMessage(QStringLiteral("切换屏幕未生效：需要操作权，或该屏已不可用"));
+                emit screenSelectRejected();
+            }
+        }
         emit screenListChanged(screenList_);
         return;
     }

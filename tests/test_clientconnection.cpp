@@ -27,6 +27,7 @@
 #include "protocol/FileTransfer.h"
 #include "protocol/Frame.h"
 #include "protocol/InputEvent.h"
+#include "protocol/ScreenControl.h"
 
 // ClientConnection 的**通用行为**测试。
 //
@@ -82,6 +83,8 @@ private slots:
     void rejectedTokenRequestLogsRefusal();
     // 文本直送：未持令牌不发帧（只申请）、持令牌发 INPUT_TEXT、空串/超长本地拒绝
     void sendTextSendsInputText();
+    // M-3：选屏与输入同门控（未持令牌只申请不发送）；请求未被采纳时明确报信号
+    void selectScreenRequiresTokenAndReportsRejection();
     // 远端光标帧（v8）：合法帧转发为信号、坏载荷静默丢弃、断连发 cursorReset
     void cursorFramesEmitSignalsAndResetOnDisconnect();
 };
@@ -1422,6 +1425,98 @@ void TestClientConnection::sendTextSendsInputText()
     QVERIFY2(!conn.sendText(QStringLiteral("关着总开关")), "键鼠总开关关着时不该发送");
     QTest::qWait(100);
     QCOMPARE(texts.size(), 1);
+
+    conn.disconnectNow();
+}
+
+// M-3：选屏与输入 / 剪贴板同一道门 —— 未持操作权时本地拦截（只申请、不发帧）；
+// 持操作权后发出；若对端未采纳（回来的屏列表 current 没落到请求那块，例如操作权
+// 刚好被收回 / 那块屏不可用），必须发 screenSelectRejected 让界面给出明确提示，
+// 而不是让用户以为点了没反应。
+void TestClientConnection::selectScreenRequiresTokenAndReportsRejection()
+{
+    QVector<quint8> requested;
+
+    lanrdp::HostServer host(QStringLiteral("secret"));
+    lanrdp::AuthBackoff::Config cfg;
+    cfg.baseDelayMs = 0;
+    cfg.maxDelayMs  = 0;
+    host.setBackoffConfig(cfg);
+    QVERIFY(host.listen(0, QHostAddress::LocalHost));
+
+    lanrdp::Session *peer = nullptr;
+    QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
+                     [&peer](lanrdp::Session *session) { peer = session; });
+
+    lanrdp::ClientConnection conn;
+    QSignalSpy logs(&conn, &lanrdp::ClientConnection::logMessage);
+    QSignalSpy rejected(&conn, &lanrdp::ClientConnection::screenSelectRejected);
+    conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
+    QTRY_VERIFY(conn.ready());
+    QTRY_VERIFY(peer != nullptr);
+
+    QObject::connect(peer, &lanrdp::Session::frameReceived, peer,
+                     [&requested](const lanrdp::Frame &f) {
+                         if (f.type
+                             != static_cast<std::uint8_t>(lanrdp::FrameType::ScreenSelect))
+                             return;
+                         if (auto idx = lanrdp::decodeScreenSelect(f.payload))
+                             requested.append(*idx);
+                     });
+
+    auto hasLog = [&logs](const QString &needle) {
+        for (const QList<QVariant> &args : logs) {
+            if (args.value(0).toString().contains(needle))
+                return true;
+        }
+        return false;
+    };
+
+    // 双屏列表（current = 0）：先让客户端知道有哪几块屏可切
+    lanrdp::ScreenList list;
+    lanrdp::ScreenInfo s0;
+    s0.x = 0; s0.y = 0; s0.width = 1920; s0.height = 1080; s0.primary = true;
+    lanrdp::ScreenInfo s1;
+    s1.x = 1920; s1.y = 0; s1.width = 1920; s1.height = 1080; s1.primary = false;
+    list.screens << s0 << s1;
+    list.current = 0;
+    peer->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::ScreenList),
+                    lanrdp::encodeScreenList(list));
+    QTRY_VERIFY(conn.hasScreenList());
+
+    // ① 未持操作权：本地拦截 —— 不发 SCREEN_SELECT，日志里给出明确原因
+    QVERIFY(!conn.hasToken());
+    QVERIFY2(!conn.selectScreen(1), "未持操作权时不该声称已发出选屏请求");
+    QTest::qWait(150);
+    QVERIFY2(requested.isEmpty(), "未持操作权时不该有 SCREEN_SELECT 发到对端");
+    QVERIFY2(hasLog(QStringLiteral("切换屏幕需要操作权")),
+             "未持操作权选屏应当记一行明确提示");
+
+    // ② 拿到操作权：请求真的发出
+    lanrdp::Frame grant;
+    grant.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenGrant);
+    peer->sendFrame(grant);
+    QTRY_VERIFY(conn.hasToken());
+    QVERIFY(conn.selectScreen(1));
+    QTRY_COMPARE(requested.size(), 1);
+    QCOMPARE(requested.last(), quint8(1));
+
+    // ③ 对端未采纳：回来的列表仍停在 0（如操作权途中被收回）⇒ 必须报拒绝信号
+    peer->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::ScreenList),
+                    lanrdp::encodeScreenList(list));
+    QTRY_COMPARE(rejected.count(), 1);
+    QVERIFY2(hasLog(QStringLiteral("切换屏幕未生效")), "被拒时应有明确提示日志");
+
+    // ④ 再次请求并被采纳（current = 1）：不再额外报拒绝
+    QVERIFY(conn.selectScreen(1));
+    QTRY_COMPARE(requested.size(), 2);
+    lanrdp::ScreenList accepted = list;
+    accepted.current = 1;
+    peer->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::ScreenList),
+                    lanrdp::encodeScreenList(accepted));
+    QTRY_COMPARE(int(conn.screenList().current), 1);
+    QTest::qWait(100);
+    QCOMPARE(rejected.count(), 1);
 
     conn.disconnectNow();
 }

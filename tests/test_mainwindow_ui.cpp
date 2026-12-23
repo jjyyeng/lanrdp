@@ -4313,7 +4313,7 @@ void TestMainWindowUi::screenMenuListsEveryMonitorAndMarksCurrent()
     QVERIFY2(!actions.at(0)->isChecked(), "当前是屏 2，屏 1 不该打勾");
     QVERIFY2(actions.at(1)->isChecked(), "当前是屏 2，必须打勾");
 
-    // 点第一项 ⇒ 往对端发一次 SCREEN_SELECT(0)
+    // M-3：选屏要持操作权。未持有时点击 ⇒ 本地拦截、不发 SCREEN_SELECT，状态栏明确提示
     QVector<quint8> requested;
     QObject::connect(peer, &lanrdp::Session::frameReceived, peer,
                      [&requested](const lanrdp::Frame &f) {
@@ -4322,6 +4322,22 @@ void TestMainWindowUi::screenMenuListsEveryMonitorAndMarksCurrent()
                          if (auto idx = lanrdp::decodeScreenSelect(f.payload))
                              requested.append(*idx);
                      });
+
+    auto *status = w.findChild<QLabel *>(QStringLiteral("statusLabel"));
+    QVERIFY2(status, "状态栏标签应当存在（objectName=statusLabel）");
+
+    actions.at(0)->trigger();
+    QTest::qWait(150);
+    QVERIFY2(requested.isEmpty(), "未持操作权时不该往对端发 SCREEN_SELECT");
+    QTRY_VERIFY_WITH_TIMEOUT(
+        status->text().contains(QStringLiteral("切换屏幕需要操作权")), 1000);
+
+    // 取得操作权后：同一项真的往对端发 SCREEN_SELECT(0)
+    lanrdp::Frame grant;
+    grant.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenGrant);
+    peer->sendFrame(grant);
+    QTRY_VERIFY(view->connection()->hasToken());
+
     actions.at(0)->trigger();
     QTRY_VERIFY_WITH_TIMEOUT(!requested.isEmpty(), 3000);
     QCOMPARE(requested.last(), quint8(0));

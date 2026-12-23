@@ -249,6 +249,8 @@ private slots:
     void screenListIsSentAfterAuth();
     void screenSelectAlwaysAcknowledgedWithNewList();
     void invalidScreenSelectDoesNotChangeOutput();
+    // M-3：切屏与输入 / 剪贴板同一道门，未持操作权的请求被拒但仍回列表
+    void screenSelectRequiresToken();
 
     // M-4：输入注入令牌桶 + 操作权拒绝日志按会话限频
     void inputInjectionIsRateLimited();
@@ -892,6 +894,12 @@ void TestHostController::screenSelectAlwaysAcknowledgedWithNewList()
     QTRY_COMPARE(hc.clientCount(), 1);
     QTRY_VERIFY_WITH_TIMEOUT(!lists.isEmpty(), 5000);
 
+    // M-3：切屏要持操作权 —— 先拿到令牌，才走到「请求被采纳」这条路。
+    lanrdp::Frame req;
+    req.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenReq);
+    client.sendFrame(req);
+    QTRY_VERIFY_WITH_TIMEOUT(hc.holderSession() != nullptr, 5000);
+
     const int before = lists.size();
     client.sendFrame(static_cast<quint8>(lanrdp::FrameType::ScreenSelect),
                      lanrdp::encodeScreenSelect(0));
@@ -925,6 +933,13 @@ void TestHostController::invalidScreenSelectDoesNotChangeOutput()
     QTRY_COMPARE(hc.clientCount(), 1);
     QTRY_VERIFY_WITH_TIMEOUT(!lists.isEmpty(), 5000);
 
+    // 先持操作权：本用例验的是「越界 index 不改状态但必回列表」，
+    // 别被 M-3 的操作权门提前拦下变成另一条分支。
+    lanrdp::Frame req;
+    req.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenReq);
+    client.sendFrame(req);
+    QTRY_VERIFY_WITH_TIMEOUT(hc.holderSession() != nullptr, 5000);
+
     const quint8 beforeCurrent = lists.first().current;
     const int    beforeIndex   = hc.screenOutputIndex();
     const int    beforeCount   = lists.size();
@@ -935,6 +950,61 @@ void TestHostController::invalidScreenSelectDoesNotChangeOutput()
     QTRY_VERIFY_WITH_TIMEOUT(lists.size() > beforeCount, 5000);
 
     QCOMPARE(lists.last().current, beforeCurrent);
+    QCOMPARE(hc.screenOutputIndex(), beforeIndex);
+}
+
+// M-3：选屏改的是被控端全局状态（所有人的画面一起切走），必须与输入 / 剪贴板
+// 同一道门 —— 未持操作权的观看者发 SCREEN_SELECT 不能生效，但仍回一份列表
+// 当明确答复（控制端不做本地推测）；拿到操作权后同一请求即被采纳。
+void TestHostController::screenSelectRequiresToken()
+{
+    lanrdp::HostController hc;
+    QVERIFY(hc.start(0, QStringLiteral("s3cret")));
+
+    auto *socket = new QTcpSocket();
+    socket->connectToHost(QHostAddress::LocalHost, hc.port());
+    QVERIFY(socket->waitForConnected(3000));
+
+    lanrdp::Session client(socket);
+    QVector<lanrdp::ScreenList> lists;
+    QObject::connect(&client, &lanrdp::Session::frameReceived, &client,
+                     [&lists](const lanrdp::Frame &frame) {
+                         if (frame.type != static_cast<quint8>(lanrdp::FrameType::ScreenList))
+                             return;
+                         if (auto decoded = lanrdp::decodeScreenList(frame.payload))
+                             lists.append(*decoded);
+                     });
+
+    lanrdp::AuthClient auth(&client, QStringLiteral("s3cret"));
+    auth.start();
+    QTRY_COMPARE(hc.clientCount(), 1);
+    QTRY_VERIFY_WITH_TIMEOUT(!lists.isEmpty(), 5000);
+
+    // ⚠️ HostController 析构时还会 emit logLine：一律用 QSignalSpy（见 logLines 注释）
+    QSignalSpy logs(&hc, &lanrdp::HostController::logLine);
+    const int beforeIndex = hc.screenOutputIndex();
+    const int beforeCount = lists.size();
+
+    // ① 未持操作权：被拒 + 记一行日志，但必须回一份最新列表当答复。
+    client.sendFrame(static_cast<quint8>(lanrdp::FrameType::ScreenSelect),
+                     lanrdp::encodeScreenSelect(0));
+    QTRY_VERIFY_WITH_TIMEOUT(lists.size() > beforeCount, 5000);
+    QVERIFY2(!logLines(logs).filter(QStringLiteral("选屏请求被拒")).isEmpty(),
+             qPrintable(logLines(logs).join(QLatin1Char('\n'))));
+    QCOMPARE(hc.screenOutputIndex(), beforeIndex);
+
+    // ② 取得操作权后：同一请求被采纳，不再出现拒绝日志。
+    lanrdp::Frame req;
+    req.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenReq);
+    client.sendFrame(req);
+    QTRY_VERIFY_WITH_TIMEOUT(hc.holderSession() != nullptr, 5000);
+
+    const int rejectedBefore = logLines(logs).filter(QStringLiteral("选屏请求被拒")).size();
+    const int countBefore    = lists.size();
+    client.sendFrame(static_cast<quint8>(lanrdp::FrameType::ScreenSelect),
+                     lanrdp::encodeScreenSelect(0));
+    QTRY_VERIFY_WITH_TIMEOUT(lists.size() > countBefore, 5000);
+    QCOMPARE(logLines(logs).filter(QStringLiteral("选屏请求被拒")).size(), rejectedBefore);
     QCOMPARE(hc.screenOutputIndex(), beforeIndex);
 }
 

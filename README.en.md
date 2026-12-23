@@ -14,7 +14,8 @@ external services, no installer.
   maximized)
 - **Multiple viewers**: one host accepts up to 4 viewers connected simultaneously
 - **Monitor switching**: when the host has more than one display, the floating bar lets you pick
-  which one to stream (one at a time)
+  which one to stream (one at a time); switching screens requires the input token (same gate as
+  input, clipboard and files)
 - **Input token**: only one viewer can drive mouse and keyboard at a time — request it, yield it,
   or have the host revoke it
 - **Send text**: the viewer's floating bar has **Send text**, which delivers a block of text straight
@@ -111,7 +112,8 @@ the steps below.
    paste them on your own machine (Ctrl+V)
 5. If the host has two or more displays, a **Screen** button appears on the floating bar — use it
    to choose which one to view (only one is streamed at a time; single-monitor hosts never show
-   this button)
+   this button). Switching screens requires input control: viewers without it get a status-bar
+   prompt and a control request; if the request is not applied, an explicit notice tells you so
 6. To hear the host: menu **Settings → Settings…** → tick **Receive remote audio** (on by default,
    remembered)
 

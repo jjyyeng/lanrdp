@@ -642,6 +642,15 @@ void HostController::handleSessionFrame(Session *session, const Frame &frame)
         const auto index = decodeScreenSelect(frame.payload);
         if (!index)
             return;   // 坏载荷静默丢弃（与音频同规矩：不值得为它断连接）
+        // 选屏改的是被控端**全局**状态（所有人的画面一起切走、强制换屏出 IDR），
+        // 门槛与输入 / 剪贴板 / 文件一致：只有持操作权的那一端能切，观看者只能看。
+        if (!tokenGate_.holds(tokenOf(session))) {
+            emit logLine(QStringLiteral("选屏请求被拒：未持有操作权（第 %1 块）")
+                             .arg(int(*index) + 1));
+            // 请求必须有明确答复：回一份最新列表，把对方界面拉回真实状态。
+            broadcastScreenList();
+            return;
+        }
         applyScreenSelect(*index);
         return;
     }

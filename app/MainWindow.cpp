@@ -2058,6 +2058,13 @@ void MainWindow::wireConnection(lanrdp::RemoteView *view)
                 showTransientStatus(tr("操作权申请被拒：对方已锁定操作，或正有其他人操作"), 6000);
             });
 
+    // 选屏请求未被采纳（操作权在途中被收回 / 那块屏已不可用）：同样在状态栏闪一句，
+    // 否则界面只是「没切过去」，用户分不清是没权限还是点了没反应。
+    connect(c, &lanrdp::ClientConnection::screenSelectRejected,
+            this, [this]() {
+                showTransientStatus(tr("切换屏幕未生效：需要操作权，或该屏已不可用"), 6000);
+            });
+
     connect(c, &lanrdp::ClientConnection::handshakeFinished,
             this, [this, view](bool ok, const QString &message) {
                 if (ok) {
@@ -2689,6 +2696,13 @@ QMenu *MainWindow::createScreenMenu(lanrdp::RemoteView *view)
                 return;
             if (i >= conn->screenList().screens.size())
                 return;   // 列表在弹出期间变短了（对端拔了一块屏）
+            // 选屏与输入 / 剪贴板同一道门：未持操作权时本地拦截、明确告知，
+            // 并顺手申请操作权（selectScreen 内部只发 TokenReq、不发选屏帧）。
+            if (!conn->hasToken()) {
+                conn->selectScreen(i);
+                showTransientStatus(tr("切换屏幕需要操作权：已申请，取得后再选"), 6000);
+                return;
+            }
             conn->selectScreen(i);
         });
     }
