@@ -11,6 +11,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <memory>
 
 #ifdef Q_OS_WIN
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -27,6 +28,9 @@
 #include "net/Auth.h"
 #include "net/FileReceiver.h"
 #include "net/Session.h"
+#include "protocol/Clipboard.h"
+#include "protocol/FileChannel.h"
+#include "protocol/FileTransfer.h"
 #include "protocol/Frame.h"
 #include "protocol/InputEvent.h"
 #include "protocol/ScreenControl.h"
@@ -110,6 +114,85 @@ QStringList logLines(const QSignalSpy &spy)
     return out;
 }
 
+// 协议 v9 测试用：控制端连接（接收并记录文件通道票据）。
+struct ControlPeer
+{
+    QTcpSocket         *socket  = nullptr;
+    lanrdp::Session    *session = nullptr;
+    lanrdp::AuthClient *auth    = nullptr;
+    QByteArray          ticket;
+
+    ~ControlPeer()
+    {
+        delete auth;
+        delete session;   // Session 接管 socket 所有权
+    }
+};
+
+std::unique_ptr<ControlPeer> openControlPeer(quint16 port, const QString &password)
+{
+    auto p        = std::make_unique<ControlPeer>();
+    p->socket     = new QTcpSocket();
+    p->socket->connectToHost(QHostAddress::LocalHost, port);
+    if (!p->socket->waitForConnected(3000))
+        return p;
+
+    p->session = new lanrdp::Session(p->socket);
+    ControlPeer *raw = p.get();
+    QObject::connect(p->session, &lanrdp::Session::frameReceived, p->session,
+                     [raw](const lanrdp::Frame &f) {
+                         if (f.type
+                             == static_cast<std::uint8_t>(lanrdp::FrameType::FileChannelTicket))
+                             raw->ticket = f.payload;
+                     });
+    p->auth = new lanrdp::AuthClient(p->session, password);
+    p->auth->start();
+    return p;
+}
+
+QByteArray waitTicket(ControlPeer &p, int timeoutMs = 3000)
+{
+    QElapsedTimer t;
+    t.start();
+    while (p.ticket.size() != int(lanrdp::kFileChannelTicketSize) && t.elapsed() < timeoutMs)
+        QTest::qWait(10);
+    return p.ticket;
+}
+
+// 文件通道连接（第二 TCP）。
+struct FilePeer
+{
+    QTcpSocket         *socket  = nullptr;
+    lanrdp::Session    *session = nullptr;
+    lanrdp::AuthClient *auth    = nullptr;
+    bool                ok      = false;
+    bool                failed  = false;
+
+    ~FilePeer()
+    {
+        delete auth;
+        delete session;
+    }
+};
+
+std::unique_ptr<FilePeer> openFilePeer(quint16 port, const QByteArray &ticket,
+                                       const QString &password)
+{
+    auto p        = std::make_unique<FilePeer>();
+    p->socket     = new QTcpSocket();
+    p->socket->connectToHost(QHostAddress::LocalHost, port);
+    if (!p->socket->waitForConnected(3000))
+        return p;
+
+    p->session = new lanrdp::Session(p->socket);
+    p->auth    = new lanrdp::AuthClient(p->session, password);
+    FilePeer *raw = p.get();
+    QObject::connect(p->auth, &lanrdp::AuthClient::succeeded, p->auth, [raw]() { raw->ok = true; });
+    QObject::connect(p->auth, &lanrdp::AuthClient::failed, p->auth, [raw]() { raw->failed = true; });
+    p->auth->start(lanrdp::encodeFileChannelHello(ticket));
+    return p;
+}
+
 } // namespace
 
 class TestHostController : public QObject
@@ -176,6 +259,13 @@ private slots:
 
     // 取消发送（F-8）：被控端 → 控制端方向取消后对端立刻清理，不等超时
     void hostSendCancelStopsAndCleansReceiver();
+
+    // ---- 协议 v9：文件通道 ----
+    void controlChannelFileFramesAreIgnored();
+    void fileChannelInboundFilesRequireToken();
+    void outboundFilesNeedReadyFileChannel();
+    void fileChannelDisconnectCleansTransferButKeepsControl();
+    void controlDisconnectClosesItsFileChannelOnly();
 };
 
 void TestHostController::startsAndStopsListening()
@@ -877,9 +967,28 @@ void TestHostController::clipboardFilesGoToTheTokenHolder()
     QVERIFY(socket->waitForConnected(3000));
 
     lanrdp::Session client(socket);
+    QByteArray ticket;
+    QObject::connect(&client, &lanrdp::Session::frameReceived, &client,
+                     [&ticket](const lanrdp::Frame &f) {
+                         if (f.type
+                             == static_cast<std::uint8_t>(lanrdp::FrameType::FileChannelTicket))
+                             ticket = f.payload;
+                     });
     lanrdp::AuthClient auth(&client, QStringLiteral("s3cret"));
     auth.start();
     QTRY_COMPARE(hc.clientCount(), 1);
+    QTRY_COMPARE(ticket.size(), int(lanrdp::kFileChannelTicketSize));
+
+    // 协议 v9：文件走第二条连接（文件通道），控制会话上不再收文件帧。
+    auto *fileSocket = new QTcpSocket();
+    fileSocket->connectToHost(QHostAddress::LocalHost, hc.port());
+    QVERIFY(fileSocket->waitForConnected(3000));
+    lanrdp::Session fileSession(fileSocket);
+    lanrdp::AuthClient fileAuth(&fileSession, QStringLiteral("s3cret"));
+    bool fileOk = false;
+    QObject::connect(&fileAuth, &lanrdp::AuthClient::succeeded, [&fileOk]() { fileOk = true; });
+    fileAuth.start(lanrdp::encodeFileChannelHello(ticket));
+    QTRY_VERIFY_WITH_TIMEOUT(fileOk, 3000);
 
     // 控制端那侧的接收器（生产里在 ClientConnection 内，这里直接用同一个类）
     lanrdp::FileReceiver receiver(recvDir.path());
@@ -889,7 +998,7 @@ void TestHostController::clipboardFilesGoToTheTokenHolder()
                          if (ok)
                              landed.append(path);
                      });
-    QObject::connect(&client, &lanrdp::Session::frameReceived, &receiver,
+    QObject::connect(&fileSession, &lanrdp::Session::frameReceived, &receiver,
                      [&receiver, &client](const lanrdp::Frame &frame) {
                          receiver.onFrame(&client, frame);
                      });
@@ -947,9 +1056,28 @@ void TestHostController::pickedFilesGoToTheTokenHolder()
     QVERIFY(socket->waitForConnected(3000));
 
     lanrdp::Session client(socket);
+    QByteArray ticket;
+    QObject::connect(&client, &lanrdp::Session::frameReceived, &client,
+                     [&ticket](const lanrdp::Frame &f) {
+                         if (f.type
+                             == static_cast<std::uint8_t>(lanrdp::FrameType::FileChannelTicket))
+                             ticket = f.payload;
+                     });
     lanrdp::AuthClient auth(&client, QStringLiteral("s3cret"));
     auth.start();
     QTRY_COMPARE(hc.clientCount(), 1);
+    QTRY_COMPARE(ticket.size(), int(lanrdp::kFileChannelTicketSize));
+
+    // 协议 v9：打开第二条连接（文件通道）
+    auto *fileSocket = new QTcpSocket();
+    fileSocket->connectToHost(QHostAddress::LocalHost, hc.port());
+    QVERIFY(fileSocket->waitForConnected(3000));
+    lanrdp::Session fileSession(fileSocket);
+    lanrdp::AuthClient fileAuth(&fileSession, QStringLiteral("s3cret"));
+    bool fileOk = false;
+    QObject::connect(&fileAuth, &lanrdp::AuthClient::succeeded, [&fileOk]() { fileOk = true; });
+    fileAuth.start(lanrdp::encodeFileChannelHello(ticket));
+    QTRY_VERIFY_WITH_TIMEOUT(fileOk, 3000);
 
     lanrdp::FileReceiver receiver(recvDir.path());
     QStringList landed;
@@ -959,7 +1087,7 @@ void TestHostController::pickedFilesGoToTheTokenHolder()
                          if (ok)
                              landed.append(path);
                      });
-    QObject::connect(&client, &lanrdp::Session::frameReceived, &receiver,
+    QObject::connect(&fileSession, &lanrdp::Session::frameReceived, &receiver,
                      [&receiver, &client, &types](const lanrdp::Frame &frame) {
                          types.append(int(frame.type));
                          receiver.onFrame(&client, frame);
@@ -1337,9 +1465,28 @@ void TestHostController::hostSendCancelStopsAndCleansReceiver()
     QVERIFY(socket->waitForConnected(3000));
 
     lanrdp::Session client(socket);
+    QByteArray ticket;
+    QObject::connect(&client, &lanrdp::Session::frameReceived, &client,
+                     [&ticket](const lanrdp::Frame &f) {
+                         if (f.type
+                             == static_cast<std::uint8_t>(lanrdp::FrameType::FileChannelTicket))
+                             ticket = f.payload;
+                     });
     lanrdp::AuthClient auth(&client, QStringLiteral("s3cret"));
     auth.start();
     QTRY_COMPARE(hc.clientCount(), 1);
+    QTRY_COMPARE(ticket.size(), int(lanrdp::kFileChannelTicketSize));
+
+    // 协议 v9：文件走第二条连接（文件通道）
+    auto *fileSocket = new QTcpSocket();
+    fileSocket->connectToHost(QHostAddress::LocalHost, hc.port());
+    QVERIFY(fileSocket->waitForConnected(3000));
+    lanrdp::Session fileSession(fileSocket);
+    lanrdp::AuthClient fileAuth(&fileSession, QStringLiteral("s3cret"));
+    bool fileOk = false;
+    QObject::connect(&fileAuth, &lanrdp::AuthClient::succeeded, [&fileOk]() { fileOk = true; });
+    fileAuth.start(lanrdp::encodeFileChannelHello(ticket));
+    QTRY_VERIFY_WITH_TIMEOUT(fileOk, 3000);
 
     lanrdp::FileReceiver receiver(recvDir.path());
     QStringList          recvMessages;
@@ -1347,7 +1494,7 @@ void TestHostController::hostSendCancelStopsAndCleansReceiver()
                      [&recvMessages](bool, const QString &, const QString &message) {
                          recvMessages.append(message);
                      });
-    QObject::connect(&client, &lanrdp::Session::frameReceived, &receiver,
+    QObject::connect(&fileSession, &lanrdp::Session::frameReceived, &receiver,
                      [&receiver, &client](const lanrdp::Frame &frame) {
                          receiver.onFrame(&client, frame);
                      });
@@ -1376,6 +1523,350 @@ void TestHostController::hostSendCancelStopsAndCleansReceiver()
     QVERIFY2(recvMessages.last().contains(QStringLiteral("对方取消了发送")),
              qPrintable(recvMessages.last()));
     QTRY_COMPARE_WITH_TIMEOUT(QDir(recvDir.path()).entryList(QDir::Files).size(), 0, 5000);
+}
+
+// ---------------------------------------------------------------------------
+// 协议 v9：文件通道
+// ---------------------------------------------------------------------------
+
+// 角色隔离：控制通道上发来的 FILE_* / CLIPBOARD_FILES 一律忽略（哪怕持有令牌）；
+// 同样两帧经文件通道发来才会生效。
+void TestHostController::controlChannelFileFramesAreIgnored()
+{
+    QTemporaryDir recvDir;
+    QVERIFY(recvDir.isValid());
+
+    lanrdp::HostController hc;
+    hc.setReceiveDir(recvDir.path());
+    QVERIFY(hc.start(0, QStringLiteral("s3cret")));
+
+    auto ctrl = openControlPeer(hc.port(), QStringLiteral("s3cret"));
+    QVERIFY(ctrl->session);
+    const QByteArray ticket = waitTicket(*ctrl);
+    QCOMPARE(ticket.size(), int(lanrdp::kFileChannelTicketSize));
+    QTRY_COMPARE(hc.clientCount(), 1);
+
+    // 先拿到操作权（若没令牌，门控本身会挡住，测不出角色隔离）
+    lanrdp::Frame req;
+    req.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenReq);
+    ctrl->session->sendFrame(req);
+    QTRY_VERIFY(hc.hasInputHolder());
+
+    QSignalSpy clipboardSpy(&hc, &lanrdp::HostController::clipboardFrameReceived);
+    QSignalSpy fileStartedSpy(&hc, &lanrdp::HostController::fileStarted);
+    QSignalSpy fileReceivedSpy(&hc, &lanrdp::HostController::fileReceived);
+
+    // 在控制通道上发剪贴板文件清单：必须被忽略
+    const auto manifestOpt = lanrdp::encodeClipboardFiles({QStringLiteral("a.txt")});
+    QVERIFY(manifestOpt.has_value());
+    const QByteArray manifest = *manifestOpt;
+    ctrl->session->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::ClipboardFiles),
+                             manifest);
+    QTest::qWait(400);
+    QCOMPARE(clipboardSpy.count(), 0);
+
+    // 同样的清单走文件通道：生效
+    auto file = openFilePeer(hc.port(), ticket, QStringLiteral("s3cret"));
+    QVERIFY(file->session);
+    QTRY_VERIFY_WITH_TIMEOUT(file->ok, 3000);
+
+    file->session->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::ClipboardFiles),
+                             manifest);
+    QTRY_COMPARE(clipboardSpy.count(), 1);
+    QCOMPARE(fileStartedSpy.count(), 0);
+    QCOMPARE(fileReceivedSpy.count(), 0);
+    QVERIFY(QDir(recvDir.path()).entryList(QDir::Files).isEmpty());
+}
+
+// 文件通道上的 FILE_* 必须持有操作权：未持令牌被忽略、持令牌可落盘、收权后再次被拒。
+void TestHostController::fileChannelInboundFilesRequireToken()
+{
+    QTemporaryDir recvDir;
+    QVERIFY(recvDir.isValid());
+
+    lanrdp::HostController hc;
+    hc.setReceiveDir(recvDir.path());
+    QVERIFY(hc.start(0, QStringLiteral("s3cret")));
+
+    auto ctrl = openControlPeer(hc.port(), QStringLiteral("s3cret"));
+    QVERIFY(ctrl->session);
+    const QByteArray ticket = waitTicket(*ctrl);
+    QCOMPARE(ticket.size(), 32);
+    QTRY_COMPARE(hc.clientCount(), 1);
+
+    auto file = openFilePeer(hc.port(), ticket, QStringLiteral("s3cret"));
+    QVERIFY(file->session);
+    QTRY_VERIFY_WITH_TIMEOUT(file->ok, 3000);
+
+    QSignalSpy startedSpy(&hc, &lanrdp::HostController::fileStarted);
+    QSignalSpy receivedSpy(&hc, &lanrdp::HostController::fileReceived);
+
+    const QByteArray data = QByteArrayLiteral("abc");
+
+    auto sendWholeFile = [&](std::uint32_t transferId, const QString &name) {
+        lanrdp::FileHeader h;
+        h.transferId = transferId;
+        h.name       = name;
+        h.totalSize  = static_cast<quint64>(data.size());
+        file->session->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::FileHeader),
+                                 lanrdp::encodeFileHeader(h));
+
+        lanrdp::FileChunk c;
+        c.transferId = transferId;
+        c.offset     = 0;
+        c.data       = data;
+        file->session->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::FileChunk),
+                                 lanrdp::encodeFileChunk(c));
+
+        lanrdp::FileEnd e;
+        e.transferId = transferId;
+        e.bytesSent  = static_cast<quint64>(data.size());
+        e.sha256     = lanrdp::sha256Of(data);
+        file->session->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::FileEnd),
+                                 lanrdp::encodeFileEnd(e));
+    };
+
+    // ① 未持令牌：忽略，不落盘、不开始
+    sendWholeFile(1, QStringLiteral("no-token.txt"));
+    QTest::qWait(400);
+    QCOMPARE(startedSpy.count(), 0);
+    QCOMPARE(receivedSpy.count(), 0);
+    QVERIFY(QDir(recvDir.path()).entryList(QDir::Files).isEmpty());
+
+    // ② 持令牌：同一份帧成功落盘
+    lanrdp::Frame req;
+    req.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenReq);
+    ctrl->session->sendFrame(req);
+    QTRY_VERIFY(hc.hasInputHolder());
+
+    sendWholeFile(2, QStringLiteral("token.txt"));
+    QTRY_COMPARE_WITH_TIMEOUT(receivedSpy.count(), 1, 5000);
+    QVERIFY2(receivedSpy.first().at(0).toBool(), "持令牌时文件应成功落盘");
+    QCOMPARE(startedSpy.count(), 1);
+
+    // ③ 收回令牌：再次被拒
+    hc.takeInput();
+    QVERIFY(!hc.hasInputHolder());
+    sendWholeFile(3, QStringLiteral("after-revoke.txt"));
+    QTest::qWait(400);
+    QCOMPARE(startedSpy.count(), 1);
+    QCOMPARE(receivedSpy.count(), 1);
+}
+
+// 被控端 → 控制端：文件通道尚未就绪时不发并给出日志；就绪后正常送达，
+// 且控制通道上不出现任何文件相关帧。
+void TestHostController::outboundFilesNeedReadyFileChannel()
+{
+    QTemporaryDir sendDir;
+    QTemporaryDir recvDir;
+    QVERIFY(sendDir.isValid() && recvDir.isValid());
+
+    const QString src = QDir(sendDir.path()).absoluteFilePath(QStringLiteral("ready.txt"));
+    {
+        QFile f(src);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QByteArrayLiteral("need-file-channel"));
+        f.close();
+    }
+
+    lanrdp::HostController hc;
+    QVERIFY(hc.start(0, QStringLiteral("s3cret")));
+
+    auto ctrl = openControlPeer(hc.port(), QStringLiteral("s3cret"));
+    QVERIFY(ctrl->session);
+    const QByteArray ticket = waitTicket(*ctrl);
+    QCOMPARE(ticket.size(), 32);
+    QTRY_COMPARE(hc.clientCount(), 1);
+
+    // 记录控制通道收到的帧类型（不应出现文件相关帧）
+    QList<int> controlTypes;
+    QObject::connect(ctrl->session, &lanrdp::Session::frameReceived, ctrl->session,
+                     [&controlTypes](const lanrdp::Frame &f) { controlTypes.append(int(f.type)); });
+
+    // 先拿操作权，但不建文件通道
+    lanrdp::Frame req;
+    req.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenReq);
+    ctrl->session->sendFrame(req);
+    QTRY_VERIFY(hc.hasInputHolder());
+
+    QSignalSpy logs(&hc, &lanrdp::HostController::logLine);
+    QVERIFY2(!hc.sendFilesToHolder({src}), "文件通道未就绪时不该发");
+    QTRY_VERIFY(!logLines(logs).filter(QStringLiteral("文件通道尚未就绪")).isEmpty());
+
+    QTest::qWait(300);
+    QVERIFY(QDir(recvDir.path()).entryList(QDir::Files).isEmpty());
+    for (int t : controlTypes)
+        QVERIFY2(!lanrdp::isFileRelatedFrame(static_cast<std::uint8_t>(t)),
+                 qPrintable(QStringLiteral("控制通道不该出现文件帧 type=%1").arg(t)));
+
+    // 打开文件通道后正常发送
+    auto file = openFilePeer(hc.port(), ticket, QStringLiteral("s3cret"));
+    QVERIFY(file->session);
+    QTRY_VERIFY_WITH_TIMEOUT(file->ok, 3000);
+
+    lanrdp::FileReceiver receiver(recvDir.path());
+    QStringList            landed;
+    int                    sourceTag = 1;
+    QObject::connect(&receiver, &lanrdp::FileReceiver::finished, &receiver,
+                     [&landed](bool ok, const QString &path, const QString &) {
+                         if (ok)
+                             landed.append(path);
+                     });
+    QObject::connect(file->session, &lanrdp::Session::frameReceived, &receiver,
+                     [&receiver, &sourceTag](const lanrdp::Frame &f) {
+                         receiver.onFrame(&sourceTag, f);
+                     });
+
+    QVERIFY(hc.sendFilesToHolder({src}));
+    QTRY_COMPARE_WITH_TIMEOUT(landed.size(), 1, 15000);
+    QFile back(landed.first());
+    QVERIFY(back.open(QIODevice::ReadOnly));
+    QCOMPARE(back.readAll(), QByteArrayLiteral("need-file-channel"));
+}
+
+// 文件通道断开：入站半截文件删除、出站队列中止；但控制会话与令牌保持不受影响。
+void TestHostController::fileChannelDisconnectCleansTransferButKeepsControl()
+{
+    QTemporaryDir recvDir;
+    QTemporaryDir sendDir;
+    QVERIFY(recvDir.isValid() && sendDir.isValid());
+
+    const QString src = QDir(sendDir.path()).absoluteFilePath(QStringLiteral("slow.bin"));
+    {
+        QFile f(src);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QByteArray(1024 * 1024, 'z'));
+        f.close();
+    }
+
+    lanrdp::HostController hc;
+    hc.setReceiveDir(recvDir.path());
+    hc.setSendRateLimitBytesPerSecond(64 * 1024);
+    QVERIFY(hc.start(0, QStringLiteral("s3cret")));
+
+    auto ctrl = openControlPeer(hc.port(), QStringLiteral("s3cret"));
+    QVERIFY(ctrl->session);
+    const QByteArray ticket = waitTicket(*ctrl);
+    QCOMPARE(ticket.size(), 32);
+    QTRY_COMPARE(hc.clientCount(), 1);
+
+    auto file = openFilePeer(hc.port(), ticket, QStringLiteral("s3cret"));
+    QVERIFY(file->session);
+    QTRY_VERIFY_WITH_TIMEOUT(file->ok, 3000);
+
+    lanrdp::Frame req;
+    req.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenReq);
+    ctrl->session->sendFrame(req);
+    QTRY_VERIFY(hc.hasInputHolder());
+
+    // 入站：发 HEADER + 一块，不收尾（留下半截文件）
+    lanrdp::FileHeader h;
+    h.transferId = 7;
+    h.name       = QStringLiteral("half.bin");
+    h.totalSize  = 1024 * 1024;
+    file->session->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::FileHeader),
+                             lanrdp::encodeFileHeader(h));
+    lanrdp::FileChunk c;
+    c.transferId = 7;
+    c.offset     = 0;
+    c.data       = QByteArray(64 * 1024, 'q');
+    file->session->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::FileChunk),
+                             lanrdp::encodeFileChunk(c));
+    QTRY_VERIFY_WITH_TIMEOUT(!QDir(recvDir.path()).entryList(QDir::Files).isEmpty(), 3000);
+
+    // 出站：慢速发大文件，确保断开时仍在途
+    QSignalSpy sendStarted(&hc, &lanrdp::HostController::fileSendStarted);
+    QSignalSpy sendFinished(&hc, &lanrdp::HostController::fileSendFinished);
+    QVERIFY(hc.sendFilesToHolder({src}));
+    QTRY_COMPARE_WITH_TIMEOUT(sendStarted.count(), 1, 5000);
+
+    // 断开文件通道（控制连接保持）
+    file->socket->disconnectFromHost();
+
+    // 出站队列被中止
+    QTRY_COMPARE_WITH_TIMEOUT(sendFinished.count(), 1, 5000);
+    QVERIFY2(!sendFinished.first().at(0).toBool(), "通道断开后发送不能报成功");
+
+    // 入站半截文件被清理
+    QTRY_COMPARE_WITH_TIMEOUT(QDir(recvDir.path()).entryList(QDir::Files).size(), 0, 3000);
+
+    // 控制会话与令牌状态保持
+    QTest::qWait(200);
+    QCOMPARE(hc.clientCount(), 1);
+    QVERIFY2(hc.hasInputHolder(), "文件通道断开不该影响控制会话的令牌");
+    QCOMPARE(ctrl->socket->state(), QAbstractSocket::ConnectedState);
+}
+
+// 控制端断开：其文件通道被级联关闭；其他控制端的文件通道不受影响、仍可收文件。
+void TestHostController::controlDisconnectClosesItsFileChannelOnly()
+{
+    QTemporaryDir recvDir;
+    QTemporaryDir sendDir;
+    QVERIFY(recvDir.isValid() && sendDir.isValid());
+
+    const QString src = QDir(sendDir.path()).absoluteFilePath(QStringLiteral("to-b.txt"));
+    {
+        QFile f(src);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QByteArrayLiteral("for-b"));
+        f.close();
+    }
+
+    lanrdp::HostController hc;
+    QVERIFY(hc.start(0, QStringLiteral("s3cret")));
+
+    auto ctrlA = openControlPeer(hc.port(), QStringLiteral("s3cret"));
+    QVERIFY(ctrlA->session);
+    const QByteArray ticketA = waitTicket(*ctrlA);
+    QCOMPARE(ticketA.size(), 32);
+
+    auto ctrlB = openControlPeer(hc.port(), QStringLiteral("s3cret"));
+    QVERIFY(ctrlB->session);
+    const QByteArray ticketB = waitTicket(*ctrlB);
+    QCOMPARE(ticketB.size(), 32);
+    QTRY_COMPARE(hc.clientCount(), 2);
+
+    auto fileA = openFilePeer(hc.port(), ticketA, QStringLiteral("s3cret"));
+    auto fileB = openFilePeer(hc.port(), ticketB, QStringLiteral("s3cret"));
+    QTRY_VERIFY_WITH_TIMEOUT(fileA->ok, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(fileB->ok, 3000);
+
+    // A 拿走令牌后，断开 A 的控制连接
+    lanrdp::Frame req;
+    req.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenReq);
+    ctrlA->session->sendFrame(req);
+    QTRY_VERIFY(hc.hasInputHolder());
+
+    ctrlA->socket->disconnectFromHost();
+    QTRY_COMPARE_WITH_TIMEOUT(hc.clientCount(), 1, 5000);
+    // A 的文件通道应被服务端关闭（客户端侧看到断开）
+    QTRY_COMPARE_WITH_TIMEOUT(fileA->socket->state(), QAbstractSocket::UnconnectedState, 5000);
+    // A 断开释放了令牌
+    QTRY_VERIFY(!hc.hasInputHolder());
+    QCOMPARE(ctrlB->socket->state(), QAbstractSocket::ConnectedState);
+
+    // B 仍可拿令牌并通过自己的文件通道收文件
+    ctrlB->session->sendFrame(req);
+    QTRY_VERIFY(hc.hasInputHolder());
+
+    lanrdp::FileReceiver receiver(recvDir.path());
+    QStringList            landed;
+    int                    sourceTag = 2;
+    QObject::connect(&receiver, &lanrdp::FileReceiver::finished, &receiver,
+                     [&landed](bool ok, const QString &path, const QString &) {
+                         if (ok)
+                             landed.append(path);
+                     });
+    QObject::connect(fileB->session, &lanrdp::Session::frameReceived, &receiver,
+                     [&receiver, &sourceTag](const lanrdp::Frame &f) {
+                         receiver.onFrame(&sourceTag, f);
+                     });
+
+    QVERIFY(hc.sendFilesToHolder({src}));
+    QTRY_COMPARE_WITH_TIMEOUT(landed.size(), 1, 15000);
+    QFile back(landed.first());
+    QVERIFY(back.open(QIODevice::ReadOnly));
+    QCOMPARE(back.readAll(), QByteArrayLiteral("for-b"));
 }
 
 QTEST_GUILESS_MAIN(TestHostController)

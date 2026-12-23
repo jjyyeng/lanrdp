@@ -517,6 +517,14 @@ bool MainWindow::clientReady() const
     return c && c->ready();
 }
 
+// 协议 v9：文件通道是控制端另行建立第二条连接（票据绑定 + 口令握手），
+// 它比控制连接就绪晚一小段 —— 命令行发文件要等它，不能赌固定毫秒数。
+bool MainWindow::clientFileChannelReady() const
+{
+    auto *c = activeConnection();
+    return c && c->fileChannelReady();
+}
+
 bool MainWindow::canRequestToken() const
 {
     auto *c = activeConnection();
@@ -2989,26 +2997,63 @@ void MainWindow::halfCloseClientWhenFlushed()
     if (!sock || sock->state() != QAbstractSocket::ConnectedState)
         return;
 
+    // 协议 v9：文件走第二条连接（文件通道）。收尾必须**两路都排空**，而且
+    // **控制连接最后半关** —— 被控端收到控制连接的 EOF 会级联关闭该会话的文件通道；
+    // 控制 FIN 若先到，还在路上的文件块会被掐断（大文件只落半截）。
+    // 收尾阶段不再需要重连：关掉自动重连，文件通道随后断开也不会再排重试。
+    c->setAutoReconnectEnabled(false);
+    c->cancelReconnect();
+
     connect(sock, &QTcpSocket::disconnected, this, [this]() { emit clientClosed(); });
 
-    auto halfClose = [sock]() {
-        if (sock->state() != QAbstractSocket::ConnectedState)
+    auto halfClose = [](QTcpSocket *s) {
+        if (!s || s->state() != QAbstractSocket::ConnectedState)
             return;
         // 只关写方向：FIN 排在已排队的数据之后，且不像 closesocket() 那样
         // 在读缓冲非空时回 RST（RST 会把还没被确认的发送队列一起丢掉）。
-        ::shutdown(static_cast<SOCKET>(sock->socketDescriptor()), SD_SEND);
+        ::shutdown(static_cast<SOCKET>(s->socketDescriptor()), SD_SEND);
     };
 
-    if (sock->bytesToWrite() == 0) {
-        halfClose();
+    auto halfCloseControlWhenFlushed = [this, sock, halfClose]() {
+        if (sock->bytesToWrite() == 0) {
+            halfClose(sock);
+            return;
+        }
+        // 还有没交给内核的就等它排空 —— FIN 必须排在数据后面。
+        // 重复进来只是再调一次 shutdown()，第二次是空操作。
+        connect(sock, &QTcpSocket::bytesWritten, this, [sock, halfClose](qint64) {
+            if (sock->bytesToWrite() == 0)
+                halfClose(sock);
+        });
+    };
+
+    auto *fileSession = c->fileSession();
+    QTcpSocket *fileSock = fileSession ? fileSession->socket() : nullptr;
+    if (!fileSock || fileSock->state() != QAbstractSocket::ConnectedState) {
+        halfCloseControlWhenFlushed();
         return;
     }
-    // 还有没交给内核的就等它排空 —— FIN 必须排在数据后面。
-    // 重复进来只是再调一次 shutdown()，第二次是空操作。
-    connect(sock, &QTcpSocket::bytesWritten, this, [sock, halfClose](qint64) {
-        if (sock->bytesToWrite() == 0)
-            halfClose();
-    });
+
+    // 文件通道：等 `fileSent` 之后残留在用户态缓冲里的文件块也排空 → 半关文件写方向；
+    // 对端读尽（含 FILE_END）后会关掉它那一侧，本端看到 disconnected 才轮到控制连接。
+    auto fileHalfClosed = std::make_shared<bool>(false);
+    auto maybeHalfCloseFile = [fileSock, halfClose, fileHalfClosed]() {
+        if (*fileHalfClosed)
+            return;
+        *fileHalfClosed = true;
+        halfClose(fileSock);
+    };
+    connect(fileSock, &QTcpSocket::disconnected, this,
+            [halfCloseControlWhenFlushed]() { halfCloseControlWhenFlushed(); });
+    if (fileSock->bytesToWrite() == 0) {
+        maybeHalfCloseFile();
+    } else {
+        connect(fileSock, &QTcpSocket::bytesWritten, this,
+                [fileSock, maybeHalfCloseFile](qint64) {
+                    if (fileSock->bytesToWrite() == 0)
+                        maybeHalfCloseFile();
+                });
+    }
 }
 
 void MainWindow::onSendFileClicked()

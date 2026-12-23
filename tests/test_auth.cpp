@@ -9,6 +9,7 @@
 #include "net/Auth.h"
 #include "net/AuthBackoff.h"
 #include "net/Session.h"
+#include "protocol/FileChannel.h"
 #include "protocol/Frame.h"
 
 // 鉴权握手（正确口令 -> HANDSHAKE_OK / 错误口令 -> HANDSHAKE_DENY）
@@ -28,6 +29,11 @@ private slots:
     void responseIsHmacOfPasswordAndNonce();
     void replayingOldResponseIsRejected();
     void duplicateResponseDoesNotAuthenticateTwice();
+
+    // 协议 v9：HANDSHAKE_REQ 载荷（角色/票据）+ helloValidator + Binding 拒绝
+    void helloPayloadIsDeliveredAndVisible();
+    void helloValidatorFailureRejectsWithBinding();
+    void emptyHelloDecodesAsControlWithValidator();
 
     // 登录失败退避（纯逻辑，注入时钟，不真等）
     void backoffAllowsFirstAttempt();
@@ -312,6 +318,147 @@ void TestAuth::duplicateResponseDoesNotAuthenticateTwice()
 
     QCOMPARE(authed, 1);
     QCOMPARE(denied, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 协议 v9：HANDSHAKE_REQ 载荷
+// ---------------------------------------------------------------------------
+
+// 控制端带 hello 载荷发起：服务端 handshake 成功后 helloPayload() 能读到同一份，
+// 且 validator 在口令通过后被调用一次、返回 true 时不拦截。
+void TestAuth::helloPayloadIsDeliveredAndVisible()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    const QString password = QStringLiteral("s3cret");
+
+    QTcpSocket *clientSock = new QTcpSocket();
+    clientSock->connectToHost(QHostAddress::LocalHost, server.serverPort());
+    QVERIFY(clientSock->waitForConnected(3000));
+    QVERIFY(server.waitForNewConnection(3000));
+
+    auto *serverSession = new lanrdp::Session(server.nextPendingConnection());
+    auto *clientSession = new lanrdp::Session(clientSock);
+
+    lanrdp::AuthServer authServer(password);
+    QByteArray seenByValidator;
+    int        validatorCalls = 0;
+    authServer.setHelloValidator([&](const QByteArray &payload) {
+        ++validatorCalls;
+        seenByValidator = payload;
+        return true;
+    });
+    authServer.attach(serverSession);
+
+    bool serverOk = false;
+    QObject::connect(&authServer, &lanrdp::AuthServer::authenticated,
+                     [&serverOk]() { serverOk = true; });
+
+    const QByteArray ticket(32, 'T');
+    const QByteArray hello = lanrdp::encodeFileChannelHello(ticket);
+    QCOMPARE(hello.size(), 33);
+
+    lanrdp::AuthClient authClient(clientSession, password);
+    bool clientOk = false;
+    QObject::connect(&authClient, &lanrdp::AuthClient::succeeded, [&clientOk]() { clientOk = true; });
+    authClient.start(hello);
+
+    QTRY_VERIFY_WITH_TIMEOUT(clientOk, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(serverOk, 3000);
+    QCOMPARE(authServer.helloPayload(), hello);
+    QCOMPARE(seenByValidator, hello);
+    QCOMPARE(validatorCalls, 1);
+}
+
+// validator 返回 false ⇒ 回 DENY（客户端 failed）、rejected 原因为 Binding、
+// 且**不**调用 acceptGuard（角色/票据不对不该消耗容量判定）。
+void TestAuth::helloValidatorFailureRejectsWithBinding()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    const QString password = QStringLiteral("s3cret");
+
+    QTcpSocket *clientSock = new QTcpSocket();
+    clientSock->connectToHost(QHostAddress::LocalHost, server.serverPort());
+    QVERIFY(clientSock->waitForConnected(3000));
+    QVERIFY(server.waitForNewConnection(3000));
+
+    auto *serverSession = new lanrdp::Session(server.nextPendingConnection());
+    auto *clientSession = new lanrdp::Session(clientSock);
+
+    lanrdp::AuthServer authServer(password);
+    int acceptGuardCalls = 0;
+    authServer.setAcceptGuard([&]() {
+        ++acceptGuardCalls;
+        return true;
+    });
+    authServer.setHelloValidator([](const QByteArray &) { return false; });
+    authServer.attach(serverSession);
+
+    bool authed = false;
+    bool rejected = false;
+    lanrdp::AuthServer::RejectReason reason = lanrdp::AuthServer::RejectReason::Password;
+    QObject::connect(&authServer, &lanrdp::AuthServer::authenticated, [&]() { authed = true; });
+    QObject::connect(&authServer, &lanrdp::AuthServer::rejected,
+                     [&](lanrdp::Session *, lanrdp::AuthServer::RejectReason r) {
+                         rejected = true;
+                         reason   = r;
+                     });
+
+    QByteArray badHello(33, '\0');
+    badHello[0] = char(0x02);   // 角色字节非法
+
+    lanrdp::AuthClient authClient(clientSession, password);
+    bool clientFailed = false;
+    QObject::connect(&authClient, &lanrdp::AuthClient::failed, [&]() { clientFailed = true; });
+    authClient.start(badHello);
+
+    QTRY_VERIFY_WITH_TIMEOUT(clientFailed, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(rejected, 3000);
+    QVERIFY(!authed);
+    QCOMPARE(reason, lanrdp::AuthServer::RejectReason::Binding);
+    QCOMPARE(acceptGuardCalls, 0);
+}
+
+// 设置了 validator 时，空载荷（控制通道）仍按 Control 处理、能正常通过。
+void TestAuth::emptyHelloDecodesAsControlWithValidator()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    const QString password = QStringLiteral("s3cret");
+
+    QTcpSocket *clientSock = new QTcpSocket();
+    clientSock->connectToHost(QHostAddress::LocalHost, server.serverPort());
+    QVERIFY(clientSock->waitForConnected(3000));
+    QVERIFY(server.waitForNewConnection(3000));
+
+    auto *serverSession = new lanrdp::Session(server.nextPendingConnection());
+    auto *clientSession = new lanrdp::Session(clientSock);
+
+    lanrdp::AuthServer authServer(password);
+    bool sawControl = false;
+    authServer.setHelloValidator([&](const QByteArray &payload) {
+        const auto hello = lanrdp::decodeHandshakeHello(payload);
+        if (!hello || hello->role != lanrdp::HandshakeHello::Role::Control)
+            return false;
+        sawControl = true;
+        return true;
+    });
+    authServer.attach(serverSession);
+
+    bool serverOk = false;
+    QObject::connect(&authServer, &lanrdp::AuthServer::authenticated,
+                     [&serverOk]() { serverOk = true; });
+
+    lanrdp::AuthClient authClient(clientSession, password);
+    bool clientOk = false;
+    QObject::connect(&authClient, &lanrdp::AuthClient::succeeded, [&clientOk]() { clientOk = true; });
+    authClient.start();   // 无参 = 空载荷（旧调用）
+
+    QTRY_VERIFY_WITH_TIMEOUT(clientOk, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(serverOk, 3000);
+    QVERIFY(sawControl);
+    QVERIFY(authServer.helloPayload().isEmpty());
 }
 
 // ---------------------------------------------------------------------------

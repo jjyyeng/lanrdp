@@ -133,10 +133,16 @@ public:
     // ---- 状态查询（给 UI / 测试）----
     bool ready() const { return ready_; }               // 已握手
     bool connected() const { return session_ != nullptr; }  // 已建会话对象（可能仍在连 / 已连失败）
+    // 协议 v9：文件通道是否已就绪（控制通道握手成功 + 收到票据 + 第二条连接
+    // 鉴权完成）。sendFiles / sendClipboardFiles 需要它为 true。
+    bool fileChannelReady() const { return fileReady_ && fileSession_ != nullptr; }
     bool hasToken() const { return hasToken_; }
     bool canRequestToken() const { return !tokenRequested_ && !tokenCooldownActive(); }
     bool reconnectPending() const;
     Session *session() const { return session_; }
+    // 协议 v9 文件通道的会话（未建 / 已断开时为 nullptr）。主要给收尾（等缓冲排空）
+    // 与测试用：文件数据都走它，控制连接的排空口径不等于文件发完了。
+    Session *fileSession() const { return fileSession_; }
 
     // 死链判定（纯函数，便于不起真连接就钉住口径）。判据 = 对端静默超过了
     // deadTimeoutMs；静默的**计时起点**分两种：
@@ -206,6 +212,11 @@ public:
     // 停掉在途退避并清零计数（关自动重连 / 用户断开时用）。
     void cancelReconnect();
 
+    // 文件通道自动重连的基准延迟（默认 1000 ms；1→2→4→8→10 s 封顶）。
+    // 测试可压到毫秒级，不必真等 10 秒。
+    void setFileReconnectBaseDelayMs(int ms) { fileReconnectBaseDelayMs_ = ms; }
+    int  fileReconnectBaseDelayMs() const { return fileReconnectBaseDelayMs_; }
+
     // 自动重连退避的**基准延迟**（默认 1000 ms；随后 ×2、×4… 由封顶值截住）。
     // 做成可配置是为了让测试把它压到毫秒级，不必真等 30 秒。
     void setReconnectBaseDelayMs(int ms) { reconnectBaseDelayMs_ = ms; }
@@ -257,6 +268,9 @@ signals:
     void screenListChanged(const lanrdp::ScreenList &list);
     void connectionLost();                      // 连接断开 → 上层复位界面
     void inputSent(int kind);                   // 成功发出一帧输入
+    // 文件通道就绪 / 断开（协议 v9）。文件通道断开**不**触发 connectionLost，
+    // 控制画面与输入不受影响；上层如需提示进度可观察这个信号。
+    void fileChannelChanged(bool ready);
 
     // ---- 远端光标（协议 v8）----
     // 位置 / 尺寸都归一化到被抓显示器（0..65535，与输入坐标同口径）。
@@ -283,7 +297,14 @@ private slots:
 
 private:
     void handleFrame(const Frame &frame);  // 收帧总入口（心跳 / 令牌 / 剪贴板 / 画面）
-    void bindFileQueue();                  // 把发送队列绑到当前会话
+    // ---- 文件通道（协议 v9，第二条 TCP）----
+    void handleFileFrame(const Frame &frame);   // 文件通道收帧总入口
+    void maybeOpenFileChannel();                // 票据到 + 控制就绪时建第二条连接
+    void dropFileChannel();                     // 拆文件通道（中止传输 / 丢弃半截文件）
+    void scheduleFileReconnect();               // 文件通道断开的退避重连
+    void onFileReconnectTimeout();
+    void onFileAuthTimeout();
+    void bindFileQueue();                  // 把发送队列绑到当前会话（文件通道）
     void ensureFileReceiver();             // 惰性建接收器（落盘目录固定取自 receiveDir_）
     void scheduleReconnect();
     void onSocketDisconnected();
@@ -295,6 +316,12 @@ private:
 
     Session      *session_    = nullptr;
     AuthClient   *authClient_ = nullptr;
+    // 协议 v9：文件通道（第二条 TCP）独立于控制会话。文件帧与剪贴板文件清单只走它。
+    Session      *fileSession_     = nullptr;
+    AuthClient   *fileAuthClient_  = nullptr;
+    QByteArray    fileTicket_;          // 控制通道下发的 32 B 文件通道票据
+    bool          fileReady_       = false;
+    bool          fileChannelEverReady_ = false;   // 是否 emit 过 true（避免重复 false）
     // 解码跑在**专属工作线程**里（DecoderWorker 持有 H264Decoder）。
     // 之前是 `H264Decoder *decoder_` 直接用 —— 4 路 4K 时把 UI 线程打到 125–155%，
     // 多视窗根本落不了地。惰性创建：首次收到 H.264 时按码流尺寸起一个 worker。
@@ -308,6 +335,8 @@ private:
 
     QTimer *heartbeatTimer_ = nullptr;  // 3 s：发心跳 + 判死
     QTimer *reconnectTimer_ = nullptr;  // singleShot：退避重连
+    QTimer *fileReconnectTimer_ = nullptr;  // singleShot：文件通道断开的退避重连
+    QTimer *fileAuthTimeout_    = nullptr;  // singleShot：文件通道握手超时
 
     bool hasToken_               = false;
     bool tokenRequested_         = false;
@@ -344,6 +373,8 @@ private:
     int     reconnectAttempt_ = 0;
     int     reconnectBaseDelayMs_ = 1000;  // 退避基准（1 → 2 → 4 … s，测试可压到毫秒）
     int     maxReconnectAttempts_ = 20;    // 连续自动重连上限（0 = 不限）
+    int     fileReconnectAttempt_ = 0;     // 文件通道连续重连次数（就绪即清零）
+    int     fileReconnectBaseDelayMs_ = 1000;  // 文件通道退避基准（1→2→4→8→10 s 封顶）
     QElapsedTimer attemptTimer_;  // 本次连接尝试已过去多久（判「连上却没握手」用）
 
     quint64 rxFrames_ = 0;

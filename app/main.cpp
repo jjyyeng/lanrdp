@@ -20,6 +20,7 @@
 #include <QTextStream>
 #include <QTimer>
 
+#include <functional>
 #include <memory>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -368,7 +369,16 @@ int main(int argc, char *argv[])
                                  app.exit(1);
                                  return;
                              }
-                             QTimer::singleShot(200, &window, [&app, &window, sendFilePath]() {
+                             // 协议 v9：文件走第二条连接（文件通道），控制握手完成后
+                             // 还要等票据 + 文件通道握手就绪。固定等 200 ms 是在赌
+                             // 它已经起来 —— 改成轮询 fileChannelReady（最多等 10 s）。
+                             auto retry    = std::make_shared<std::function<void()>>();
+                             auto attempts = std::make_shared<int>(0);
+                             *retry       = [&app, &window, sendFilePath, retry, attempts]() {
+                                 if (!window.clientFileChannelReady() && ++(*attempts) < 200) {
+                                     QTimer::singleShot(50, &window, *retry);
+                                     return;
+                                 }
                                  if (!window.sendFile(sendFilePath)) {
                                      QTextStream inner(stdout);
                                      inner << "FILE SENT not-started (文件不可读或连接已断开)"
@@ -376,7 +386,8 @@ int main(int argc, char *argv[])
                                      inner.flush();
                                      app.exit(1);
                                  }
-                             });
+                             };
+                             QTimer::singleShot(0, &window, *retry);
                          }, Qt::SingleShotConnection);
 
         QObject::connect(&window, &MainWindow::fileSent, &window,

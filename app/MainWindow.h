@@ -144,6 +144,8 @@ public:
     // 这三个查询都转发给 connection_。定义放 .cpp ——
     // ClientConnection 在头文件里只有前向声明，内联会报 incomplete type。
     bool clientReady() const;
+    // 协议 v9：文件通道（第二条连接）是否已就绪。命令行 --send-file 等它起来再发。
+    bool clientFileChannelReady() const;
     // 控制端是否「允许再自动申请一次输入令牌」（单测观察防刷屏闩的窗口，UI 用不到）。
     bool canRequestToken() const;
 

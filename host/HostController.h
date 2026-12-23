@@ -247,6 +247,13 @@ private:
     void handleDisconnected(Session *session);
     void handleSessionFrame(Session *session, const Frame &frame);
 
+    // 文件通道（协议 v9）：每个已鉴权控制会话最多一条。文件内容与剪贴板文件清单
+    // 只从文件通道收，权限按所属控制会话的令牌判定。
+    void handleFileChannelReady(Session *fileSession, Session *controlSession);
+    void handleFileChannelClosed(Session *fileSession, Session *controlSession);
+    void handleFileChannelRejected(Session *fileSession);
+    void handleFileChannelFrame(Session *controlSession, const Frame &frame);
+
     // 幂等：在当前线程里建立内部定时器（只从 start() 调）。
     void ensureTimers();
     // 令牌因「空闲超时」被让出后的统一善后：通知本人 + 补发松开 + 记一行日志。
@@ -309,6 +316,8 @@ private:
 
     TokenGate tokenGate_;
     std::unordered_map<Session *, TokenGate::Token> tokenIds_;
+    // 控制会话 -> 它的文件通道会话（协议 v9；仅本线程用）。
+    std::unordered_map<Session *, Session *> fileSessions_;
 
     // 输入注入令牌桶（见 setInputRateLimit）。
     int           inputRatePerSec_   = 500;

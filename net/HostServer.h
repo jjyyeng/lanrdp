@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QHostAddress>
 #include <QObject>
 #include <QString>
@@ -78,6 +79,15 @@ public:
 
     QVector<Session *> sessions() const { return sessions_; }
 
+    // ---- 文件通道（协议 v9）----
+    // 每个已鉴权控制会话最多绑定一条文件通道（第二条 TCP，同一监听端口）。
+    // 文件会话**不**进入 sessions_：不计入 maxClients_ 名额，也不接收画面/音频扇出。
+    //
+    // 查询：控制会话 -> 当前绑定的文件会话（没有则 nullptr；仅本线程用）。
+    Session *fileSessionFor(Session *controlSession) const;
+    // 当前在线文件通道条数。
+    int fileChannelCount() const;
+
     // 踢出控制端。dropClient 按**会话 id** 断开指定会话（id 不在池中则安全 no-op）；
     // dropAllClients 断开全部但**保持监听**，之后新控制端仍可接入。
     void dropClient(quint64 sessionId);
@@ -110,6 +120,11 @@ signals:
     void clientAuthenticated(lanrdp::Session *session);
     void clientRejected(lanrdp::Session *session);
     void clientDisconnected(lanrdp::Session *session);
+    // 文件通道绑定成功 / 断开 / 被拒。控制会话断开导致的级联关闭也发 fileChannelClosed
+    // （在控制会话被回收之前同步发出，此时 controlSession 仍有效）。
+    void fileChannelReady(lanrdp::Session *fileSession, lanrdp::Session *controlSession);
+    void fileChannelClosed(lanrdp::Session *fileSession, lanrdp::Session *controlSession);
+    void fileChannelRejected(lanrdp::Session *session);
     // 新连接因失败退避被直接挡下（尚未建 Session）。waitMs = 还需等多久。
     void connectionThrottled(const QString &sourceIp, qint64 waitMs);
     // 新连接来自本机任何局域网之外（VPN / 热点 / 别的网段），已直接断开。
@@ -122,7 +137,13 @@ private slots:
 private:
     // 会话离开池的唯一出口：移出 sessions_ + 发 clientDisconnected + deleteLater。
     // 幂等——重复调用不会重复发信号。
+    // 若该会话是控制会话且绑定了文件通道：先同步 emit fileChannelClosed 并关闭文件
+    // 通道（文件会话的 socket / Session 随之回收），再走原有控制会话清理。
     void removeSession(Session *session);
+
+    // 文件通道会话离开的唯一出口（幂等）：解绑 -> emit fileChannelClosed -> deleteLater。
+    // 绝不 emit clientDisconnected、不动 sessions_。
+    void removeFileSession(Session *session);
 
     // 按会话指针踢人。只给**本线程内部**用（心跳判死、批量断开）：
     // 池里的指针本来就由本类持有，不存在 ABA。对外一律走按 id 的 dropClient。
@@ -140,7 +161,16 @@ private:
     QVector<Session *> sessions_;
     // 已 accept、握手未出结论的会话。只在 onNewConnection 里加入，
     // 由 removeSession / 认证成功两条路径移出（覆盖拒绝、超时、断线全部结局）。
+    // 文件通道在绑定前的握手阶段同样计入这里（受同一上限与超时约束）。
     QVector<Session *> pendingAuth_;
+
+    // ---- 文件通道映射（协议 v9）----
+    // 票据表：ticket -> 控制会话；反向表用于控制会话离开时清票。
+    QHash<QByteArray, Session *> ticketOwner_;
+    QHash<Session *, QByteArray> ownerTicket_;
+    // 控制会话 <-> 文件会话（最多一对一）。
+    QHash<Session *, Session *> fileOfControl_;
+    QHash<Session *, Session *> controlOfFile_;
     int               maxClients_ = 4;
     int               maxPendingAuthOverride_ = 0;   // 0 = 自动（2 × maxClients）
     int               handshakeTimeoutMs_ = kDefaultHandshakeTimeoutMs;

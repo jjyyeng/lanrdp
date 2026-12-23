@@ -104,7 +104,10 @@ void AuthServer::attach(Session *session)
             return;
 
         if (f.type == static_cast<std::uint8_t>(FrameType::HandshakeReq)) {
-            // 客户端声明 + 发起（载荷为空）。CHALLENGE 在 attach 时已经发过了。
+            // 客户端声明 + 发起。v9 起载荷携带角色/票据（空 = 控制通道），
+            // 这里只记录，等口令通过后再交给 helloValidator_ 判定。
+            helloPayload_ = f.payload;
+            // CHALLENGE 在 attach 时已经发过了。
             //
             // ⚠️ 这里**绝不能**再调用 sendChallenge()。CHALLENGE 已发出、客户端
             // 可能已经在拿它算响应了；再换一个 nonce 会让那份响应立刻作废 ——
@@ -125,6 +128,13 @@ void AuthServer::attach(Session *session)
             timeoutTimer_->stop();
 
         if (auth::verifyResponse(f.payload, password_, nonce_)) {
+            // v9：载荷校验（文件角色 + 票据绑定）先于容量检查 —— 角色/票据不对时
+            // 即便满员也该报 Binding 而不是 Capacity，且不消耗 acceptGuard。
+            if (helloValidator_ && !helloValidator_(helloPayload_)) {
+                session_->sendFrame(static_cast<std::uint8_t>(FrameType::HandshakeDeny));
+                emit rejected(session_, RejectReason::Binding);
+                return;
+            }
             // 口令正确，但容量等接受条件不满足时也按拒绝处理（在回 OK 之前判定）。
             if (acceptGuard_ && !acceptGuard_()) {
                 session_->sendFrame(static_cast<std::uint8_t>(FrameType::HandshakeDeny));
@@ -154,7 +164,7 @@ AuthClient::AuthClient(Session *session, QString password, QObject *parent)
 {
 }
 
-void AuthClient::start()
+void AuthClient::start(const QByteArray &helloPayload)
 {
     Q_ASSERT(session_ != nullptr);
 
@@ -192,8 +202,9 @@ void AuthClient::start()
         emit failed();
     });
 
-    // 声明 + 发起（载荷为空）。真正的凭据在收到 CHALLENGE 之后才产生。
-    session_->sendFrame(static_cast<std::uint8_t>(FrameType::HandshakeReq));
+    // 声明 + 发起。控制通道载荷为空（旧行为）；文件通道载荷 = [0x01][32 B ticket]。
+    // 真正的凭据在收到 CHALLENGE 之后才产生。
+    session_->sendFrame(static_cast<std::uint8_t>(FrameType::HandshakeReq), helloPayload);
 }
 
 } // namespace lanrdp

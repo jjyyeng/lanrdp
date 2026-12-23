@@ -56,6 +56,7 @@ public:
     {
         Password,   // 口令比对失败
         Capacity,   // 口令正确，但容量等接受条件不满足（满员）
+        Binding,    // 口令正确，但 HANDSHAKE_REQ 载荷（文件角色/票据）不被接受（协议 v9）
     };
 
     explicit AuthServer(QString password, QObject *parent = nullptr);
@@ -63,11 +64,22 @@ public:
     void attach(Session *session);
     Session *session() const { return session_; }
 
+    // 收到的 HANDSHAKE_REQ 载荷（协议 v9：空 = 控制通道，33 B = 文件通道）。
+    // 未收到过时为空。供上层（HostServer）在 authenticated 回调里解析角色与票据。
+    const QByteArray &helloPayload() const { return helloPayload_; }
+
     // 接受条件：鉴权通过（口令正确）后、回 HANDSHAKE_OK 之前再问一次。
     // 返回 false 时按拒绝处理（回 DENY + emit rejected），用于满员等容量控制。
     // 未设置时一律接受。
     using AcceptGuard = std::function<bool()>;
     void setAcceptGuard(AcceptGuard guard) { acceptGuard_ = std::move(guard); }
+
+    // 载荷校验（协议 v9）：在口令通过之后、acceptGuard 之前问一次。
+    // 返回 false -> 回 DENY 并 emit rejected(..., Binding)，且**不**调用 acceptGuard。
+    // 上层用它解析 HANDSHAKE_REQ 载荷（文件角色 + 票据绑定控制会话）。
+    // 未设置时一律接受（旧控制通道行为不变）。
+    using HelloValidator = std::function<bool(const QByteArray &)>;
+    void setHelloValidator(HelloValidator validator) { helloValidator_ = std::move(validator); }
 
     // 握手超时（毫秒）。attach() 时起一个单次定时器，到点还没出结论就 abort。
     // 必须在 attach() **之前**设置（attach 时才读它）。
@@ -86,7 +98,9 @@ private:
     QString      password_;
     Session     *session_     = nullptr;
     QByteArray   nonce_;
+    QByteArray   helloPayload_;   // 收到的 HANDSHAKE_REQ 载荷（v9 角色/票据）
     AcceptGuard  acceptGuard_;
+    HelloValidator helloValidator_;
 
     // 一次性闩：给出 OK / DENY 结论后置位，之后的任何响应一律忽略。
     // 对称于 AuthClient 的 done_。缺了它，同一条连接上重发响应会让
@@ -108,7 +122,9 @@ class AuthClient : public QObject
 public:
     AuthClient(Session *session, QString password, QObject *parent = nullptr);
 
-    void start();
+    // helloPayload：HANDSHAKE_REQ 载荷（协议 v9）。空 = 控制通道（旧调用不变）；
+    // 文件通道传 encodeFileChannelHello(ticket) 的 33 B 载荷。
+    void start(const QByteArray &helloPayload = QByteArray());
 
 signals:
     void succeeded();

@@ -7,6 +7,7 @@
 #include "net/Session.h"
 #include "net/TcpRtt.h"
 #include "protocol/Clipboard.h"
+#include "protocol/FileChannel.h"
 #include "protocol/H264Frame.h"
 #include "protocol/ScreenFrame.h"
 #include "viewer/DecoderWorker.h"
@@ -33,6 +34,11 @@ constexpr int kClientDeadTimeoutMs = 10000;
 
 // 自动重连退避上限。1 → 2 → 4 → 8 → 16 → 30 s 封顶。
 constexpr int kReconnectMaxDelayMs = 30000;
+
+// 文件通道退避上限（协议 v9）：1 → 2 → 4 → 8 → 10 s 封顶。
+constexpr int kFileReconnectMaxDelayMs = 10000;
+// 文件通道握手超时：超过这段时间没有 HANDSHAKE_OK / DENY 就重连。
+constexpr int kFileAuthTimeoutMs = 10000;
 
 // H.264 解码器连续打开失败多少次才判「本机不可用」。
 // 单次失败可能只是瞬态（系统临时没资源、别的程序正占着解码器），
@@ -72,6 +78,16 @@ ClientConnection::ClientConnection(QObject *parent)
     reconnectTimer_ = new QTimer(this);
     reconnectTimer_->setSingleShot(true);
     connect(reconnectTimer_, &QTimer::timeout, this, &ClientConnection::onReconnectTimeout);
+
+    // 文件通道（协议 v9）：独立的重连 / 握手超时定时器。
+    fileReconnectTimer_ = new QTimer(this);
+    fileReconnectTimer_->setSingleShot(true);
+    connect(fileReconnectTimer_, &QTimer::timeout, this,
+            &ClientConnection::onFileReconnectTimeout);
+
+    fileAuthTimeout_ = new QTimer(this);
+    fileAuthTimeout_->setSingleShot(true);
+    connect(fileAuthTimeout_, &QTimer::timeout, this, &ClientConnection::onFileAuthTimeout);
 }
 
 ClientConnection::~ClientConnection()
@@ -81,11 +97,17 @@ ClientConnection::~ClientConnection()
     // （这条经验来自 MainWindow 析构里同等处理的那段注释。）
     if (session_ && session_->socket())
         session_->socket()->disconnect();
+    if (fileSession_ && fileSession_->socket())
+        fileSession_->socket()->disconnect();
 
     if (heartbeatTimer_)
         heartbeatTimer_->stop();
     if (reconnectTimer_)
         reconnectTimer_->stop();
+    if (fileReconnectTimer_)
+        fileReconnectTimer_->stop();
+    if (fileAuthTimeout_)
+        fileAuthTimeout_->stop();
 
     if (fileQueue_) {
         fileQueue_->abort();
@@ -174,7 +196,7 @@ void ClientConnection::connectTo(const QString &host, quint16 port, const QStrin
         handshakeReported_ = true;
         ready_             = true;
         reconnectAttempt_  = 0;  // 连上了，退避计数清零
-        bindFileQueue();         // 发送队列绑到这条 session 上
+        // 协议 v9：发送队列不再绑到控制会话 —— 文件只走文件通道（收到票据后另建）。
         emit logMessage(QStringLiteral("已连接到 %1:%2").arg(host).arg(port));
 
         // 连接成功后自动请求输入令牌（先连先得；抢不到点画面可重试）
@@ -259,6 +281,16 @@ void ClientConnection::teardown()
     if (heartbeatTimer_)
         heartbeatTimer_->stop();
 
+    // 文件通道随控制会话一起拆掉（不排重连）。
+    if (fileReconnectTimer_)
+        fileReconnectTimer_->stop();
+    if (fileAuthTimeout_)
+        fileAuthTimeout_->stop();
+    dropFileChannel();
+    fileTicket_.clear();
+    fileReconnectAttempt_ = 0;
+    fileChannelEverReady_ = false;
+
     if (hasToken_) {
         hasToken_ = false;
         emit tokenChanged(false);
@@ -274,7 +306,7 @@ void ClientConnection::teardown()
     // 远程光标叠层属于「这条连接的那台机器」，断连即收起（位置 / 形状都不该留着）。
     emit cursorReset();
 
-    // 发送器绑定在旧的 session 上，必须先中止并解绑
+    // 发送器绑定在文件通道的 session 上；必须先中止并解绑（文件通道已在上方 drop）。
     if (fileQueue_) {
         fileQueue_->abort();          // 换一台机器后，上一批没发完的文件不该继续发过去
         fileQueue_->setSession(nullptr);   // 解绑即销毁旧 FileSender
@@ -456,7 +488,8 @@ void ClientConnection::bindFileQueue()
 {
     if (!fileQueue_)
         return;
-    fileQueue_->setSession(session_);   // 内部会把上一批没发完的清掉
+    // 协议 v9：发送队列绑定到**文件通道**会话（未就绪时不绑，由调用方前置检查）。
+    fileQueue_->setSession(fileSession_);   // 内部会把上一批没发完的清掉
 }
 
 quint32 ClientConnection::nextTransferId() const
@@ -532,6 +565,11 @@ bool ClientConnection::sendFiles(const QStringList &paths)
         return false;
     if (!session_ || !ready_)
         return false;
+    // 协议 v9：文件只走文件通道；文件通道还未就绪（刚连上 / 刚断开正在重连）时拒发。
+    if (!fileChannelReady()) {
+        emit logMessage(QStringLiteral("文件通道尚未就绪，请稍后重试"));
+        return false;
+    }
 
     bindFileQueue();
     return fileQueue_->enqueue(paths);
@@ -543,6 +581,10 @@ bool ClientConnection::sendClipboardFiles(const QStringList &paths)
         return false;
     if (!session_ || !ready_) {
         emit logMessage(QStringLiteral("剪贴板里的文件没有发出去：当前没有连接"));
+        return false;
+    }
+    if (!fileChannelReady()) {
+        emit logMessage(QStringLiteral("文件通道尚未就绪，请稍后重试"));
         return false;
     }
 
@@ -569,6 +611,185 @@ void ClientConnection::setSendRateLimitBytesPerSecond(quint64 bytesPerSec)
 {
     if (fileQueue_)
         fileQueue_->setRateLimitBytesPerSecond(bytesPerSec);
+}
+
+// ---------------------------------------------------------------------------
+// 文件通道（协议 v9）：第二条 TCP，控制端发起，绑定到当前控制会话的票据
+// ---------------------------------------------------------------------------
+
+void ClientConnection::maybeOpenFileChannel()
+{
+    if (!ready_ || !session_ || fileTicket_.isEmpty() || fileSession_
+        || lastHost_.isEmpty() || lastPort_ == 0)
+        return;
+
+    if (fileReconnectTimer_)
+        fileReconnectTimer_->stop();
+
+    auto *socket = new QTcpSocket(this);
+    // 与主连接同规矩：局域网直连绝不走系统代理。
+    socket->setProxy(QNetworkProxy::NoProxy);
+
+    Session   *fs   = new Session(socket, this);
+    AuthClient *auth = new AuthClient(fs, lastPassword_, this);
+    fileSession_     = fs;
+    fileAuthClient_  = auth;
+    fileReady_       = false;
+
+    if (fileAuthTimeout_)
+        fileAuthTimeout_->start(kFileAuthTimeoutMs);
+
+    // 所有回调都以 fs 归属守卫：drop 之后旧 socket / 旧 AuthClient 的迟到信号
+    // 绝不能把新一轮连接拆掉（与主连接 isCurrentSocket 同一条教训）。
+    connect(fs, &Session::frameReceived, this, [this, fs](const Frame &frame) {
+        if (fileSession_ != fs)
+            return;
+        handleFileFrame(frame);
+    });
+    connect(fs, &Session::disconnected, this, [this, fs]() {
+        if (fileSession_ != fs)
+            return;
+        emit logMessage(QStringLiteral("文件通道已断开"));
+        dropFileChannel();
+        scheduleFileReconnect();
+    });
+    connect(auth, &AuthClient::succeeded, this, [this, fs]() {
+        if (fileSession_ != fs)
+            return;
+        if (fileAuthTimeout_)
+            fileAuthTimeout_->stop();
+        fileReady_            = true;
+        fileChannelEverReady_ = true;
+        fileReconnectAttempt_ = 0;
+        if (fileQueue_)
+            fileQueue_->setSession(fs);
+        emit logMessage(QStringLiteral("文件通道已就绪"));
+        emit fileChannelChanged(true);
+        emit stateChanged();
+    });
+    connect(auth, &AuthClient::failed, this, [this, fs]() {
+        if (fileSession_ != fs)
+            return;
+        emit logMessage(QStringLiteral("文件通道握手失败，稍后重试"));
+        dropFileChannel();
+        scheduleFileReconnect();
+    });
+    connect(socket, &QTcpSocket::connected, this, [this, fs, auth]() {
+        if (fileSession_ != fs)
+            return;
+        auth->start(encodeFileChannelHello(fileTicket_));
+    });
+    connect(socket, &QAbstractSocket::errorOccurred, this,
+            [this, fs](QAbstractSocket::SocketError) {
+                if (fileSession_ != fs)
+                    return;
+                emit logMessage(QStringLiteral("文件通道连接失败：%1")
+                                    .arg(fs->socket() ? fs->socket()->errorString() : QString()));
+                dropFileChannel();
+                scheduleFileReconnect();
+            });
+
+    socket->connectToHost(lastHost_, lastPort_);
+}
+
+void ClientConnection::onFileAuthTimeout()
+{
+    if (!fileSession_ || fileReady_)
+        return;
+    emit logMessage(QStringLiteral("文件通道握手超时，稍后重试"));
+    dropFileChannel();
+    scheduleFileReconnect();
+}
+
+void ClientConnection::onFileReconnectTimeout()
+{
+    if (!ready_ || userInitiatedDisconnect_ || !autoReconnect_ || authRejected_ || !session_)
+        return;
+    if (fileSession_)
+        return;
+    maybeOpenFileChannel();
+}
+
+void ClientConnection::dropFileChannel()
+{
+    if (fileAuthTimeout_)
+        fileAuthTimeout_->stop();
+    fileReady_ = false;
+
+    // 文件通道没了：在途发送中止、入站半截文件丢弃（控制连接与令牌不受影响）。
+    if (fileQueue_) {
+        fileQueue_->abort();
+        fileQueue_->setSession(nullptr);
+    }
+    if (fileReceiver_)
+        fileReceiver_->abort();
+
+    if (fileAuthClient_) {
+        fileAuthClient_->deleteLater();
+        fileAuthClient_ = nullptr;
+    }
+    if (fileSession_) {
+        Session *fs = fileSession_;
+        fileSession_ = nullptr;   // 先清指针：迟到信号一律被归属守卫挡下
+        if (fs->socket() && fs->socket()->state() != QAbstractSocket::UnconnectedState)
+            fs->socket()->disconnectFromHost();
+        fs->deleteLater();
+    }
+
+    if (fileChannelEverReady_) {
+        fileChannelEverReady_ = false;
+        emit fileChannelChanged(false);
+    }
+}
+
+void ClientConnection::scheduleFileReconnect()
+{
+    if (!ready_ || userInitiatedDisconnect_ || !autoReconnect_ || authRejected_
+        || lastHost_.isEmpty() || fileTicket_.isEmpty() || !session_)
+        return;
+    if (!fileReconnectTimer_ || fileReconnectTimer_->isActive() || fileSession_)
+        return;
+
+    // 1 → 2 → 4 → 8 → 10 s 封顶（与主连接退避分开，避免文件故障刷屏）
+    const int shift = std::min(fileReconnectAttempt_, 4);
+    const int delay = std::min(fileReconnectBaseDelayMs_ << shift, kFileReconnectMaxDelayMs);
+    ++fileReconnectAttempt_;
+
+    fileReconnectTimer_->start(delay);
+    emit logMessage(QStringLiteral("文件通道已断开，%1 ms 后重连…（第 %2 次）")
+                        .arg(delay)
+                        .arg(fileReconnectAttempt_));
+}
+
+void ClientConnection::handleFileFrame(const Frame &frame)
+{
+    if (!fileSession_ || !fileReady_)
+        return;
+
+    const auto type = frame.type;
+
+    // 剪贴板文件清单与文件同在文件通道上 ⇒ 同一条 TCP 保序（清单必先于 FILE_HEADER）。
+    if (type == static_cast<std::uint8_t>(FrameType::ClipboardFiles)) {
+        emit clipboardReceived(frame);
+        return;
+    }
+
+    // 文件（被控端 → 本端）：只有**本端持着操作权**时才收。
+    // `hasToken_` 就是同一道门 —— 只是看着画面的人不该有办法往本机硬盘写文件。
+    // FILE_CANCEL 也走这里（协议 v9 补上转发：对端取消时立刻清理半截文件）。
+    if (type == static_cast<std::uint8_t>(FrameType::FileHeader)
+        || type == static_cast<std::uint8_t>(FrameType::FileChunk)
+        || type == static_cast<std::uint8_t>(FrameType::FileEnd)
+        || type == static_cast<std::uint8_t>(FrameType::FileCancel)) {
+        if (!hasToken_)
+            return;
+        ensureFileReceiver();
+        if (fileReceiver_)
+            fileReceiver_->onFrame(session_, frame);   // Source = 控制会话（清理口径不变）
+        return;
+    }
+
+    // 其他帧忽略（角色隔离：文件通道只承载文件相关帧）。
 }
 
 // ---------------------------------------------------------------------------
@@ -625,25 +846,24 @@ void ClientConnection::handleFrame(const Frame &frame)
         return;
     }
 
-    // 剪贴板（文本 / 文件清单）—— 交给上层的同步器处理
-    if (type == static_cast<std::uint8_t>(FrameType::ClipboardText)
-        || type == static_cast<std::uint8_t>(FrameType::ClipboardFiles)) {
-        emit clipboardReceived(frame);
+    // 协议 v9：文件通道票据（控制通道鉴权成功后由被控端下发一次）。
+    // 收到后另起第二条 TCP（文件通道）并在那边完成口令握手 + 票据绑定。
+    if (type == static_cast<std::uint8_t>(FrameType::FileChannelTicket)) {
+        if (frame.payload.size() != static_cast<qsizetype>(kFileChannelTicketSize))
+            return;   // 非法长度忽略
+        fileTicket_ = frame.payload;
+        maybeOpenFileChannel();
         return;
     }
 
-    // 文件（被控端 → 本端）：只有**本端持着操作权**时才收。
-    // 反向没有对称的 TokenGate 可用，`hasToken_` 就是同一道门 —— 只是看着
-    // 画面的人不该有办法往本机硬盘写文件。被控端只在有人持令牌时才发，
-    // 所以这两道门正常情况下同开同闭。
-    if (type == static_cast<std::uint8_t>(FrameType::FileHeader)
-        || type == static_cast<std::uint8_t>(FrameType::FileChunk)
-        || type == static_cast<std::uint8_t>(FrameType::FileEnd)) {
-        if (!hasToken_)
-            return;
-        ensureFileReceiver();
-        if (fileReceiver_)
-            fileReceiver_->onFrame(session_, frame);
+    // 协议 v9：文件相关帧（剪贴板文件清单 + FILE_*）只允许走文件通道。
+    // 控制通道收到一律忽略，防止对端/中间人不经绑定把文件帧塞进控制连接。
+    if (isFileRelatedFrame(type))
+        return;
+
+    // 剪贴板文本 —— 交给上层的同步器处理（文件清单走文件通道，见 handleFileFrame）
+    if (type == static_cast<std::uint8_t>(FrameType::ClipboardText)) {
+        emit clipboardReceived(frame);
         return;
     }
 
@@ -819,6 +1039,10 @@ void ClientConnection::cancelReconnect()
     if (reconnectTimer_)
         reconnectTimer_->stop();
     reconnectAttempt_ = 0;
+    // 关了自动重连 / 用户断开：文件通道的退避重连也一起停。
+    if (fileReconnectTimer_)
+        fileReconnectTimer_->stop();
+    fileReconnectAttempt_ = 0;
 }
 
 // 显示预算（窗口中央区尺寸）-> 解码输出尺寸上限框。

@@ -10,6 +10,7 @@
 #include "net/FileSendQueue.h"
 #include "net/HostServer.h"
 #include "net/Session.h"
+#include "protocol/FileChannel.h"
 #include "protocol/InputEvent.h"
 #include "protocol/ScreenControl.h"
 
@@ -264,6 +265,10 @@ bool HostController::start(quint16 port, const QString &password)
     connect(host_, &HostServer::clientAuthenticated, this, &HostController::handleAuthenticated);
     connect(host_, &HostServer::clientRejected, this, &HostController::handleRejected);
     connect(host_, &HostServer::clientDisconnected, this, &HostController::handleDisconnected);
+    connect(host_, &HostServer::fileChannelReady, this, &HostController::handleFileChannelReady);
+    connect(host_, &HostServer::fileChannelClosed, this, &HostController::handleFileChannelClosed);
+    connect(host_, &HostServer::fileChannelRejected, this,
+            &HostController::handleFileChannelRejected);
 
     // 来源不在局域网：连接被直接掐掉，但必须留痕 —— 否则「另一台机器怎么都连不上」
     // 会被当成程序坏了，而真实原因是它走了 VPN / 另一个网段（0.0.0.0 让这些路也通）。
@@ -422,6 +427,10 @@ void HostController::stop()
         fileReceiver_ = nullptr;
     }
 
+    // 反向发送队列绑在文件通道会话上：host_ 销毁前先中止并解除映射。
+    abortSenderToHolder();
+    fileSessions_.clear();
+
     host_->stop();
     host_->deleteLater();   // 连同其 Session / 监听套接字一起销毁 -> 对端收到断开
     host_ = nullptr;
@@ -534,7 +543,8 @@ void HostController::handleDisconnected(Session *session)
     emit logLine(QStringLiteral("控制端断开"));
 
     // 若断开的是令牌持有者，令牌立即空出，供其他控制端请求。
-    if (session && tokenGate_.holds(tokenOf(session))) {
+    const bool wasHolder = session && tokenGate_.holds(tokenOf(session));
+    if (wasHolder) {
         tokenGate_.remove(tokenOf(session));
         // 它的「抬起」再也送不到了 —— 有悬空的按下就补一针松开。
         releaseStuckInput(QStringLiteral("操作权持有者断开"));
@@ -547,13 +557,19 @@ void HostController::handleDisconnected(Session *session)
     }
     notifyUi();
 
+    // 文件通道映射（正常情况下 HostServer 已先发 fileChannelClosed 并清理过一次）。
+    const bool hadFileChannel = session && fileSessions_.erase(session) > 0;
+
     // 半截文件不能留：对端可能正好传到一半掉线。
     // ⚠️ 只收掉**断开这条连接自己那一份** —— 接收器按来源隔离，别连累别人。
     if (fileReceiver_)
         fileReceiver_->abort(session);
 
     // 反向发送：正在发给这个人的那一批也停掉（目标已经没了）。
-    if (senderToHolder_ && senderToHolder_->session() == session)
+    // 队列绑定的是文件通道会话（不是控制会话），所以还要看「本人是否持有者」
+    // 与「本人是否曾有文件通道」——换人持有 / 断连都不会让旧批继续跑。
+    if (wasHolder || hadFileChannel
+        || (senderToHolder_ && senderToHolder_->session() == session))
         abortSenderToHolder();
 
     // 音频：先摘这一个目标；最后一个听的人走了就把采集停掉（把设备还回去）。
@@ -580,6 +596,11 @@ void HostController::handleSessionFrame(Session *session, const Frame &frame)
     // 发送侧由 HostServer 的统一定时器负责（3 s 一次），回帧纯属多余；
     // 两端都「收到就回」会形成无限乒乓，把轻量心跳变成帧风暴。
     if (frame.type == static_cast<std::uint8_t>(FrameType::Heartbeat))
+        return;
+
+    // ---- 协议 v9：文件相关帧只允许走文件通道；从控制通道发来一律忽略 ----
+    // 否则控制端可绕过文件通道绑定/票据，直接把 FILE_* 或剪贴板清单塞进控制连接。
+    if (isFileRelatedFrame(frame.type))
         return;
 
     // ---- 输入令牌帧 ----
@@ -625,21 +646,14 @@ void HostController::handleSessionFrame(Session *session, const Frame &frame)
         return;
     }
 
-    // 剪贴板 —— 只认「持有输入令牌」的那个控制端发来的内容。
+    // 剪贴板文本 —— 只认「持有输入令牌」的那个控制端发来的内容。
     // 少了这道门，任何连上的控制端都能往机主剪贴板里塞东西。
-    // 文件清单（CLIPBOARD_FILES）同属剪贴板，同一道门：它决定「这批文件要不要
-    // 写进机主的剪贴板」，影响面不比文本小。
-    if (frame.type == static_cast<std::uint8_t>(FrameType::ClipboardText)
-        || frame.type == static_cast<std::uint8_t>(FrameType::ClipboardFiles)) {
+    // （CLIPBOARD_FILES 清单属文件相关帧，协议 v9 起只走文件通道，见上面的拦截。）
+    if (frame.type == static_cast<std::uint8_t>(FrameType::ClipboardText)) {
         if (tokenGate_.holds(tokenOf(session)))
             emit clipboardFrameReceived(frame);
         return;
     }
-
-    // FILE_* 三帧交给接收器；不是文件帧时它会返回 false。
-    // 与剪贴板同级受令牌门控 —— 文件落盘同样是对本机的写操作。
-    if (fileReceiver_ && tokenGate_.holds(tokenOf(session)) && fileReceiver_->onFrame(session, frame))
-        return;
 
     // 文本直送（协议 v7）：与键盘输入同级受令牌门控 —— 注入的是字符，
     // 同样是在对方机器上「打字」。不走注入节流：一帧文字只提交一次，
@@ -719,6 +733,80 @@ void HostController::handleSessionFrame(Session *session, const Frame &frame)
 }
 
 // ---------------------------------------------------------------------------
+// 文件通道（协议 v9）
+// ---------------------------------------------------------------------------
+
+void HostController::handleFileChannelReady(Session *fileSession, Session *controlSession)
+{
+    if (!fileSession || !controlSession)
+        return;
+
+    fileSessions_[controlSession] = fileSession;
+
+    // 文件通道的收帧 lambda 以**所属控制会话**为身份传入：
+    // 权限按控制会话的令牌判，FileReceiver 的 Source 也用控制会话指针
+    // —— 会话断开 / 令牌收回的既有清理全部天然覆盖文件通道。
+    connect(fileSession, &Session::frameReceived, this,
+            [this, controlSession](const Frame &frame) {
+                handleFileChannelFrame(controlSession, frame);
+            });
+
+    emit logLine(QStringLiteral("文件通道已就绪（会话 #%1）").arg(controlSession->id()));
+}
+
+void HostController::handleFileChannelClosed(Session *fileSession, Session *controlSession)
+{
+    if (controlSession) {
+        const auto it = fileSessions_.find(controlSession);
+        if (it != fileSessions_.end() && (!fileSession || it->second == fileSession))
+            fileSessions_.erase(it);
+
+        // 入站半截文件丢掉（按来源隔离，只清这一个控制会话的）。
+        if (fileReceiver_)
+            fileReceiver_->abort(controlSession);
+    }
+
+    // 出站队列绑的是文件通道会话：通道断了就中止在途那一批。
+    if (senderToHolder_ && senderToHolder_->session() == fileSession)
+        abortSenderToHolder();
+
+    emit logLine(QStringLiteral("文件通道已关闭（会话 #%1）")
+                     .arg(controlSession ? controlSession->id() : 0));
+}
+
+void HostController::handleFileChannelRejected(Session *fileSession)
+{
+    Q_UNUSED(fileSession);
+    // 文件通道被拒（票据无效 / 重复绑定 / 口令错）不能冒泡成控制端的「口令错/已满」，
+    // 但必须留痕——否则「文件发不出去」在日志里找不到任何原因。
+    emit logLine(QStringLiteral("文件通道连接被拒绝（票据无效、重复绑定或口令错误）"));
+}
+
+void HostController::handleFileChannelFrame(Session *controlSession, const Frame &frame)
+{
+    if (!controlSession)
+        return;
+
+    // 角色隔离：文件通道只认文件相关帧；其余帧（输入/令牌/心跳/画面…）一律忽略。
+    if (!isFileRelatedFrame(frame.type))
+        return;
+
+    // 权限门控与剪贴板/文件落盘同级：只认持有输入令牌的控制会话。
+    if (!tokenGate_.holds(tokenOf(controlSession)))
+        return;
+
+    if (frame.type == static_cast<std::uint8_t>(FrameType::ClipboardFiles)) {
+        emit clipboardFrameReceived(frame);
+        return;
+    }
+
+    // FILE_HEADER / FILE_CHUNK / FILE_END / FILE_CANCEL → 接收器（Source = 控制会话）。
+    ensureFileReceiver();
+    if (fileReceiver_)
+        fileReceiver_->onFrame(controlSession, frame);
+}
+
+// ---------------------------------------------------------------------------
 // 客户端列表 / 令牌
 // ---------------------------------------------------------------------------
 
@@ -775,6 +863,14 @@ bool HostController::startSendToHolder(const QStringList &paths, bool clipboardB
         return false;
     }
 
+    // 协议 v9：文件只走持有者的文件通道；文件通道尚未就绪（或已断开）时不发。
+    Session *file = host_ ? host_->fileSessionFor(holder) : nullptr;
+    if (!file) {
+        emit logLine(QStringLiteral("文件通道尚未就绪，请稍后重试"));
+        emit statusText(tr("文件通道尚未就绪，请稍后重试"));
+        return false;
+    }
+
     if (!senderToHolder_) {
         senderToHolder_ = new FileSendQueue(this);
         connect(senderToHolder_, &FileSendQueue::started, this,
@@ -795,7 +891,8 @@ bool HostController::startSendToHolder(const QStringList &paths, bool clipboardB
     }
 
     // 换人持有 ⇒ 上一批立刻中止（`setSession` 内部 abort），不让它继续发给新人。
-    senderToHolder_->setSession(holder);
+    // 绑定到**文件通道会话**（协议 v9），控制会话只承载控制类帧。
+    senderToHolder_->setSession(file);
     senderToHolder_->setRateLimitBytesPerSecond(sendRateBytesPerSec_);
     return clipboardBatch ? senderToHolder_->enqueueClipboardBatch(paths)
                           : senderToHolder_->enqueue(paths);

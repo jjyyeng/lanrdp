@@ -12,6 +12,7 @@
 #include "net/Discovery.h"
 #include "protocol/AudioChunk.h"
 #include "protocol/Clipboard.h"
+#include "protocol/FileChannel.h"
 #include "protocol/FileTransfer.h"
 #include "protocol/Frame.h"
 #include "protocol/H264Frame.h"
@@ -96,6 +97,20 @@ void exerciseDecoders(const QByteArray &payload, Coverage *cover)
         const auto again = decodeInputText(re);
         QVERIFY(again.has_value());
         QCOMPARE(*again, *text);
+        ++cover->accepted;
+    }
+
+    // ---- 文件通道 hello（协议 v9）----
+    if (const auto hello = decodeHandshakeHello(payload)) {
+        if (hello->role == HandshakeHello::Role::Control) {
+            QVERIFY(payload.isEmpty());
+        } else {
+            QCOMPARE(hello->role, HandshakeHello::Role::File);
+            QCOMPARE(hello->ticket.size(), qsizetype(kFileChannelTicketSize));
+            QCOMPARE(payload.size(), qsizetype(1) + qsizetype(kFileChannelTicketSize));
+            QCOMPARE(static_cast<quint8>(payload.at(0)), quint8(0x01));
+            QCOMPARE(encodeFileChannelHello(hello->ticket), payload);
+        }
         ++cover->accepted;
     }
 
@@ -456,7 +471,7 @@ void TestProtocolFuzz::decodersSurviveRandomBytes()
 
     // 2) 各边界长度 × 常量 / 交替图案（覆盖 0/1 字节、全部 0xFF 之类的截断路径）
     const int lengths[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 17, 20,
-                           24, 32, 64, 128, 255, 256, 512, 1024};
+                           24, 32, 33, 64, 128, 255, 256, 512, 1024};
     for (int len : lengths) {
         for (int pattern = 0; pattern < 5; ++pattern) {
             QByteArray p;
@@ -542,6 +557,13 @@ void TestProtocolFuzz::mutatedValidSamplesStayInBounds()
         ev.kind = InputKind::KeyUp;
         samples << encodeInputEvent(ev);
         samples << encodeInputText(QStringLiteral("中文 hello 😀"));
+    }
+    {
+        samples << encodeFileChannelHello(QByteArray(kFileChannelTicketSize, '\x5A'));
+        QByteArray wrongRole(kFileChannelTicketSize + 1, '\x5A');
+        wrongRole[0] = '\x02';
+        samples << wrongRole;
+        samples << QByteArray(kFileChannelTicketSize, '\x5A');   // 少了角色字节
     }
     {
         FileHeader h;

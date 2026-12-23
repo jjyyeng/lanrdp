@@ -36,6 +36,7 @@ add_library(lanrdp_core STATIC
     protocol/AudioChunk.cpp
     protocol/ScreenControl.cpp
     protocol/Cursor.cpp
+    protocol/FileChannel.cpp
     net/Session.cpp
     net/Auth.cpp
     # Phase 22（②⑭）：按来源 IP 分桶的登录失败退避（注入时钟的纯逻辑类）。
@@ -253,6 +254,12 @@ endfunction()
 
 lanrdp_add_test(test_frame
     SOURCES tests/test_frame.cpp
+    LABELS "unit"
+)
+
+# 文件通道（协议 v9）：握手载荷编解码 / 票据帧 / 帧分类边界
+lanrdp_add_test(test_filechannel
+    SOURCES tests/test_filechannel.cpp
     LABELS "unit"
 )
 

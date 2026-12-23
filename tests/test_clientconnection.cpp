@@ -23,6 +23,7 @@
 #include "net/Session.h"
 #include "protocol/Clipboard.h"
 #include "protocol/Cursor.h"
+#include "protocol/FileChannel.h"
 #include "protocol/FileTransfer.h"
 #include "protocol/Frame.h"
 #include "protocol/InputEvent.h"
@@ -67,6 +68,14 @@ private slots:
     void clipboardBatchSkipsEmptyFilesAndKeepsManifestInSync();
     // 反向（被控端 → 控制端）：只有本端持着操作权时才把文件写到本机硬盘
     void fileFramesRequireTheInputToken();
+    // 协议 v9：控制鉴权后自动建文件通道；文件只走文件通道，控制通道无文件帧
+    void fileChannelOpensAutomaticallyAndCarriesFiles();
+    // 文件通道断开不动控制连接与令牌；同一票据自动重连后能继续收发文件
+    void fileChannelDisconnectKeepsControlAndReconnects();
+    // 主动断开 / teardown：关闭文件通道且不再重连
+    void teardownClosesFileChannelWithoutReconnect();
+    // FILE_CANCEL 经文件通道到达：立刻清理磁盘上的半截文件
+    void fileCancelOnFileChannelRemovesPartialFile();
     // 令牌申请被拒后进入冷却：期间按键不再反复重发 TokenReq
     void rejectedTokenRequestCoolsDown();
     // 令牌申请被拒给一行可见提示；持令牌被收回仍按「收回」提示
@@ -428,12 +437,12 @@ void TestClientConnection::sendFilesQueuesOneFileAtATime()
                          if (ok)
                              landed.append(path);
                      });
-    QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
-                     [&receiver](lanrdp::Session *session) {
-                         QObject::connect(session, &lanrdp::Session::frameReceived,
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelReady, &host,
+                     [&receiver](lanrdp::Session *file, lanrdp::Session *) {
+                         QObject::connect(file, &lanrdp::Session::frameReceived,
                                           receiver.get(),
-                                          [&receiver, session](const lanrdp::Frame &frame) {
-                                              receiver->onFrame(session, frame);
+                                          [&receiver, file](const lanrdp::Frame &frame) {
+                                              receiver->onFrame(file, frame);
                                           });
                      });
 
@@ -443,11 +452,9 @@ void TestClientConnection::sendFilesQueuesOneFileAtATime()
                      [&started](const QString &name, quint64) { started.append(name); });
 
     conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
-    QElapsedTimer t;
-    t.start();
-    while (!conn.ready() && t.elapsed() < 5000)
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+    QTRY_VERIFY_WITH_TIMEOUT(conn.ready(), 5000);
     QVERIFY2(conn.ready(), "应当能连上测试用被控端");
+    QTRY_VERIFY_WITH_TIMEOUT(conn.fileChannelReady(), 5000);
 
     QTemporaryDir sendDir;
     QVERIFY(sendDir.isValid());
@@ -500,12 +507,12 @@ void TestClientConnection::failedFileAbandonsTheRestOfTheBatch()
                          if (ok)
                              landed.append(QFileInfo(path).fileName());
                      });
-    QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
-                     [&receiver](lanrdp::Session *session) {
-                         QObject::connect(session, &lanrdp::Session::frameReceived,
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelReady, &host,
+                     [&receiver](lanrdp::Session *file, lanrdp::Session *) {
+                         QObject::connect(file, &lanrdp::Session::frameReceived,
                                           receiver.get(),
-                                          [&receiver, session](const lanrdp::Frame &frame) {
-                                              receiver->onFrame(session, frame);
+                                          [&receiver, file](const lanrdp::Frame &frame) {
+                                              receiver->onFrame(file, frame);
                                           });
                      });
 
@@ -518,11 +525,9 @@ void TestClientConnection::failedFileAbandonsTheRestOfTheBatch()
                      [&logs](const QString &message) { logs.append(message); });
 
     conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
-    QElapsedTimer t;
-    t.start();
-    while (!conn.ready() && t.elapsed() < 5000)
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+    QTRY_VERIFY_WITH_TIMEOUT(conn.ready(), 5000);
     QVERIFY2(conn.ready(), "应当能连上测试用被控端");
+    QTRY_VERIFY_WITH_TIMEOUT(conn.fileChannelReady(), 5000);
 
     QTemporaryDir sendDir;
     QVERIFY(sendDir.isValid());
@@ -596,13 +601,13 @@ void TestClientConnection::sendClipboardFilesSendsManifestThenFiles()
                          manifestCameFirst = landed.isEmpty();   // 清单必须先于文件
                      });
 
-    QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
-                     [&receiver, &clipboard](lanrdp::Session *session) {
-                         QObject::connect(session, &lanrdp::Session::frameReceived, receiver.get(),
-                                          [&receiver, session](const lanrdp::Frame &frame) {
-                                              receiver->onFrame(session, frame);
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelReady, &host,
+                     [&receiver, &clipboard](lanrdp::Session *file, lanrdp::Session *) {
+                         QObject::connect(file, &lanrdp::Session::frameReceived, receiver.get(),
+                                          [&receiver, file](const lanrdp::Frame &frame) {
+                                              receiver->onFrame(file, frame);
                                           });
-                         QObject::connect(session, &lanrdp::Session::frameReceived, clipboard.get(),
+                         QObject::connect(file, &lanrdp::Session::frameReceived, clipboard.get(),
                                           [&clipboard](const lanrdp::Frame &frame) {
                                               clipboard->handleFrame(frame);
                                           });
@@ -614,11 +619,9 @@ void TestClientConnection::sendClipboardFilesSendsManifestThenFiles()
                      [&logs](const QString &line) { logs.append(line); });
 
     conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
-    QElapsedTimer t;
-    t.start();
-    while (!conn.ready() && t.elapsed() < 5000)
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+    QTRY_VERIFY_WITH_TIMEOUT(conn.ready(), 5000);
     QVERIFY2(conn.ready(), "应当能连上测试用被控端");
+    QTRY_VERIFY_WITH_TIMEOUT(conn.fileChannelReady(), 5000);
 
     QTemporaryDir sendDir;
     QVERIFY(sendDir.isValid());
@@ -672,12 +675,12 @@ void TestClientConnection::emptyFilesAreSkippedWithoutAbandoningTheBatch()
                          if (ok)
                              landed.append(QFileInfo(path).fileName());
                      });
-    QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
-                     [&receiver](lanrdp::Session *session) {
-                         QObject::connect(session, &lanrdp::Session::frameReceived,
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelReady, &host,
+                     [&receiver](lanrdp::Session *file, lanrdp::Session *) {
+                         QObject::connect(file, &lanrdp::Session::frameReceived,
                                           receiver.get(),
-                                          [&receiver, session](const lanrdp::Frame &frame) {
-                                              receiver->onFrame(session, frame);
+                                          [&receiver, file](const lanrdp::Frame &frame) {
+                                              receiver->onFrame(file, frame);
                                           });
                      });
 
@@ -693,11 +696,9 @@ void TestClientConnection::emptyFilesAreSkippedWithoutAbandoningTheBatch()
                      [&statuses](const QString &text) { statuses.append(text); });
 
     conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
-    QElapsedTimer t;
-    t.start();
-    while (!conn.ready() && t.elapsed() < 5000)
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+    QTRY_VERIFY_WITH_TIMEOUT(conn.ready(), 5000);
     QVERIFY2(conn.ready(), "应当能连上测试用被控端");
+    QTRY_VERIFY_WITH_TIMEOUT(conn.fileChannelReady(), 5000);
 
     QTemporaryDir sendDir;
     QVERIFY(sendDir.isValid());
@@ -766,13 +767,13 @@ void TestClientConnection::clipboardBatchSkipsEmptyFilesAndKeepsManifestInSync()
     QObject::connect(clipboard.get(), &lanrdp::ClipboardSync::filesIncoming, clipboard.get(),
                      [&manifestCalls](const QStringList &names) { manifestCalls.append(names.join(',')); });
 
-    QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
-                     [&receiver, &clipboard](lanrdp::Session *session) {
-                         QObject::connect(session, &lanrdp::Session::frameReceived, receiver.get(),
-                                          [&receiver, session](const lanrdp::Frame &frame) {
-                                              receiver->onFrame(session, frame);
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelReady, &host,
+                     [&receiver, &clipboard](lanrdp::Session *file, lanrdp::Session *) {
+                         QObject::connect(file, &lanrdp::Session::frameReceived, receiver.get(),
+                                          [&receiver, file](const lanrdp::Frame &frame) {
+                                              receiver->onFrame(file, frame);
                                           });
-                         QObject::connect(session, &lanrdp::Session::frameReceived, clipboard.get(),
+                         QObject::connect(file, &lanrdp::Session::frameReceived, clipboard.get(),
                                           [&clipboard](const lanrdp::Frame &frame) {
                                               clipboard->handleFrame(frame);
                                           });
@@ -787,7 +788,8 @@ void TestClientConnection::clipboardBatchSkipsEmptyFilesAndKeepsManifestInSync()
                      [&statuses](const QString &line) { statuses.append(line); });
 
     conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
-    QTRY_VERIFY(conn.ready());
+    QTRY_VERIFY_WITH_TIMEOUT(conn.ready(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(conn.fileChannelReady(), 5000);
 
     QTemporaryDir sendDir;
     QVERIFY(sendDir.isValid());
@@ -837,8 +839,12 @@ void TestClientConnection::fileFramesRequireTheInputToken()
     QVERIFY(host.listen(0, QHostAddress::LocalHost));
 
     lanrdp::Session *peer = nullptr;
+    lanrdp::Session *filePeer = nullptr;
     QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
                      [&peer](lanrdp::Session *session) { peer = session; });
+    // v9 起文件帧只走文件通道（第二条连接），所以「反向传文件」要发到那上面
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelReady, &host,
+                     [&filePeer](lanrdp::Session *file, lanrdp::Session *) { filePeer = file; });
 
     QTemporaryDir recvDir;
     QVERIFY(recvDir.isValid());
@@ -854,7 +860,8 @@ void TestClientConnection::fileFramesRequireTheInputToken()
 
     conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
     QTRY_VERIFY(conn.ready());
-    QTRY_VERIFY(peer != nullptr);
+    QTRY_VERIFY(filePeer != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(conn.fileChannelReady(), 5000);
     QVERIFY2(!conn.hasToken(), "被控端没发令牌时本端不该自认为持有操作权");
 
     // 一小份完整的文件（HEADER + 一块 CHUNK + END），够走完落盘与 sha 校验。
@@ -883,7 +890,7 @@ void TestClientConnection::fileFramesRequireTheInputToken()
     };
 
     // ① 没有操作权：整份文件都不该落盘，也不该留下任何痕迹
-    sendWholeFile(peer, QStringLiteral("不给.txt"));
+    sendWholeFile(filePeer, QStringLiteral("不给.txt"));
     QTest::qWait(600);
     QVERIFY2(landed.isEmpty(), "没持操作权时不该往本机硬盘写文件");
     QCOMPARE(QDir(recvDir.path()).entryList(QDir::Files).size(), 0);
@@ -894,13 +901,303 @@ void TestClientConnection::fileFramesRequireTheInputToken()
     peer->sendFrame(grant);
     QTRY_VERIFY(conn.hasToken());
 
-    sendWholeFile(peer, QStringLiteral("给我.txt"));
+    sendWholeFile(filePeer, QStringLiteral("给我.txt"));
     QTRY_COMPARE_WITH_TIMEOUT(landed.size(), 1, 15000);
 
     QCOMPARE(QFileInfo(landed.first()).fileName(), QStringLiteral("给我.txt"));
     QFile back(landed.first());
     QVERIFY(back.open(QIODevice::ReadOnly));
     QCOMPARE(back.readAll(), body);
+
+    conn.disconnectNow();
+}
+
+// 协议 v9：控制鉴权成功后自动建立文件通道（第二条 TCP，用控制端收到的票据绑定）。
+// 文件帧只走文件通道 —— 控制通道上不该出现任何文件相关帧（角色隔离）。
+void TestClientConnection::fileChannelOpensAutomaticallyAndCarriesFiles()
+{
+    lanrdp::HostServer host(QStringLiteral("secret"));
+    lanrdp::AuthBackoff::Config cfg;
+    cfg.baseDelayMs = 0;
+    cfg.maxDelayMs  = 0;
+    host.setBackoffConfig(cfg);
+    QVERIFY(host.listen(0, QHostAddress::LocalHost));
+
+    QTemporaryDir recvDir;
+    QVERIFY(recvDir.isValid());
+    auto receiver = std::make_unique<lanrdp::FileReceiver>(recvDir.path());
+    QStringList landed;
+    QObject::connect(receiver.get(), &lanrdp::FileReceiver::finished, receiver.get(),
+                     [&landed](bool ok, const QString &path, const QString &) {
+                         if (ok)
+                             landed.append(path);
+                     });
+
+    // 控制会话收到的全部帧类型：文件相关帧一律不该出现在这里
+    QList<std::uint8_t> controlTypes;
+    QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
+                     [&controlTypes](lanrdp::Session *control) {
+                         QObject::connect(control, &lanrdp::Session::frameReceived, control,
+                                          [&controlTypes](const lanrdp::Frame &frame) {
+                                              controlTypes.append(frame.type);
+                                          });
+                     });
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelReady, &host,
+                     [&receiver](lanrdp::Session *file, lanrdp::Session *) {
+                         QObject::connect(file, &lanrdp::Session::frameReceived, receiver.get(),
+                                          [&receiver, file](const lanrdp::Frame &frame) {
+                                              receiver->onFrame(file, frame);
+                                          });
+                     });
+
+    lanrdp::ClientConnection conn;
+    QSignalSpy fileChanges(&conn, &lanrdp::ClientConnection::fileChannelChanged);
+    conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
+    QTRY_VERIFY_WITH_TIMEOUT(conn.ready(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(conn.fileChannelReady(), 5000);
+    QVERIFY2(conn.ready(), "文件通道就绪时控制连接应仍处于已连接状态");
+    QVERIFY2(!fileChanges.isEmpty() && fileChanges.last().value(0).toBool(),
+             "文件通道就绪后应发出 fileChannelChanged(true)");
+    QTRY_COMPARE_WITH_TIMEOUT(host.fileChannelCount(), 1, 3000);
+
+    QTemporaryDir sendDir;
+    QVERIFY(sendDir.isValid());
+    const QByteArray payload = QByteArray(64 * 1024, 'x') + QByteArrayLiteral("tail");
+    const QString    path    = QDir(sendDir.path()).absoluteFilePath(QStringLiteral("单向.bin"));
+    {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(payload);
+    }
+
+    QVERIFY2(conn.sendFile(path), "文件通道就绪后 sendFile 应能启动");
+    QTRY_COMPARE_WITH_TIMEOUT(landed.size(), 1, 15000);
+    QCOMPARE(QFileInfo(landed.first()).fileName(), QStringLiteral("单向.bin"));
+    QFile back(landed.first());
+    QVERIFY(back.open(QIODevice::ReadOnly));
+    QCOMPARE(back.readAll(), payload);
+
+    for (const std::uint8_t type : controlTypes) {
+        QVERIFY2(!lanrdp::isFileRelatedFrame(type),
+                 qPrintable(QStringLiteral("控制通道上出现了文件相关帧，type=%1").arg(type)));
+    }
+
+    conn.disconnectNow();
+}
+
+// 文件通道断开 ≠ 控制断开：控制连接与操作权都保留，文件通道用同一票据自动重连，
+// 重连后能继续发文件（重连是文件通道自己的事，不该触发 connectionLost）。
+void TestClientConnection::fileChannelDisconnectKeepsControlAndReconnects()
+{
+    lanrdp::HostServer host(QStringLiteral("secret"));
+    lanrdp::AuthBackoff::Config cfg;
+    cfg.baseDelayMs = 0;
+    cfg.maxDelayMs  = 0;
+    host.setBackoffConfig(cfg);
+    QVERIFY(host.listen(0, QHostAddress::LocalHost));
+
+    QTemporaryDir recvDir;
+    QVERIFY(recvDir.isValid());
+    auto receiver = std::make_unique<lanrdp::FileReceiver>(recvDir.path());
+    QStringList landed;
+    QObject::connect(receiver.get(), &lanrdp::FileReceiver::finished, receiver.get(),
+                     [&landed](bool ok, const QString &path, const QString &) {
+                         if (ok)
+                             landed.append(path);
+                     });
+
+    lanrdp::Session *controlPeer = nullptr;
+    lanrdp::Session *firstFile   = nullptr;
+    int              fileReadyCount = 0;
+    QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
+                     [&controlPeer](lanrdp::Session *control) { controlPeer = control; });
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelReady, &host,
+                     [&receiver, &firstFile, &fileReadyCount](lanrdp::Session *file,
+                                                              lanrdp::Session *) {
+                         if (!firstFile)
+                             firstFile = file;
+                         ++fileReadyCount;
+                         QObject::connect(file, &lanrdp::Session::frameReceived, receiver.get(),
+                                          [&receiver, file](const lanrdp::Frame &frame) {
+                                              receiver->onFrame(file, frame);
+                                          });
+                     });
+
+    lanrdp::ClientConnection conn;
+    conn.setFileReconnectBaseDelayMs(500);   // 压到毫秒级，别真等 1 s 退避
+    QSignalSpy lost(&conn, &lanrdp::ClientConnection::connectionLost);
+    QList<bool> fileChanges;
+    QObject::connect(&conn, &lanrdp::ClientConnection::fileChannelChanged, &conn,
+                     [&fileChanges](bool ready) { fileChanges.append(ready); });
+    QStringList logs;
+    QObject::connect(&conn, &lanrdp::ClientConnection::logMessage, &conn,
+                     [&logs](const QString &line) { logs.append(line); });
+
+    conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
+    QTRY_VERIFY_WITH_TIMEOUT(conn.ready(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(conn.fileChannelReady(), 5000);
+    QTRY_VERIFY(controlPeer != nullptr);
+    QTRY_VERIFY(firstFile != nullptr);
+    QCOMPARE(fileReadyCount, 1);
+
+    // 先拿操作权：文件通道断开后它必须原样保留（令牌挂在控制会话上）
+    lanrdp::Frame grant;
+    grant.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenGrant);
+    controlPeer->sendFrame(grant);
+    QTRY_VERIFY(conn.hasToken());
+
+    // 服务端切断文件通道（模拟对端回收 / 网络抖动）
+    firstFile->socket()->disconnectFromHost();
+    QTRY_VERIFY_WITH_TIMEOUT(!conn.fileChannelReady(), 5000);
+
+    // 控制连接不动：ready 仍为 true，没有 connectionLost，服务端控制会话仍在
+    QVERIFY2(conn.ready(), "文件通道断开不应把控制连接拆掉");
+    QCOMPARE(lost.count(), 0);
+    QTRY_COMPARE_WITH_TIMEOUT(host.fileChannelCount(), 0, 3000);
+
+    // 断开期间发文件应被本地拒绝并留下原因（不能静默失败）
+    QTemporaryDir sendDir;
+    QVERIFY(sendDir.isValid());
+    const QString path = QDir(sendDir.path()).absoluteFilePath(QStringLiteral("重连后.bin"));
+    {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(QByteArrayLiteral("after-reconnect-payload"));
+    }
+    QVERIFY2(!conn.sendFile(path), "文件通道未就绪时 sendFile 应拒绝");
+    QVERIFY2(logs.join(QLatin1Char('\n')).contains(QStringLiteral("文件通道尚未就绪")),
+             qPrintable(logs.join(QLatin1Char('\n'))));
+
+    // 自动重连（同一票据）成功；令牌仍在
+    QTRY_VERIFY_WITH_TIMEOUT(conn.fileChannelReady(), 8000);
+    QTRY_COMPARE_WITH_TIMEOUT(fileReadyCount, 2, 8000);
+    QVERIFY2(conn.ready(), "文件通道重连后控制连接应仍然就绪");
+    QVERIFY2(conn.hasToken(), "文件通道断开/重连不应影响操作权");
+    QCOMPARE(lost.count(), 0);
+
+    // 重连后文件照常发得出去
+    QVERIFY2(conn.sendFile(path), "文件通道重连后 sendFile 应能启动");
+    QTRY_COMPARE_WITH_TIMEOUT(landed.size(), 1, 15000);
+    QCOMPARE(QFileInfo(landed.first()).fileName(), QStringLiteral("重连后.bin"));
+
+    QVERIFY2(fileChanges.size() >= 3 && fileChanges.first() && !fileChanges.at(1)
+                 && fileChanges.last(),
+             "文件通道信号序列应为 true → false → true");
+
+    conn.disconnectNow();
+}
+
+// 主动断开 / teardown：文件通道一并关闭，且不会再被退避定时器拉起来。
+void TestClientConnection::teardownClosesFileChannelWithoutReconnect()
+{
+    lanrdp::HostServer host(QStringLiteral("secret"));
+    lanrdp::AuthBackoff::Config cfg;
+    cfg.baseDelayMs = 0;
+    cfg.maxDelayMs  = 0;
+    host.setBackoffConfig(cfg);
+    QVERIFY(host.listen(0, QHostAddress::LocalHost));
+
+    int fileReadyCount = 0;
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelReady, &host,
+                     [&fileReadyCount](lanrdp::Session *, lanrdp::Session *) {
+                         ++fileReadyCount;
+                     });
+
+    lanrdp::ClientConnection conn;
+    conn.setFileReconnectBaseDelayMs(100);
+    conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
+    QTRY_VERIFY_WITH_TIMEOUT(conn.ready(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(conn.fileChannelReady(), 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(fileReadyCount, 1, 3000);
+
+    // ① 用户点【断开】
+    conn.disconnectNow();
+    QVERIFY(!conn.ready());
+    QVERIFY(!conn.fileChannelReady());
+    QTRY_COMPARE_WITH_TIMEOUT(host.fileChannelCount(), 0, 3000);
+    QTest::qWait(500);   // 远超 100 ms 的基准退避
+    QCOMPARE(fileReadyCount, 1);
+    QVERIFY(!conn.fileChannelReady());
+
+    // ② 直接 teardown（如上层拆会话）：同样关掉文件通道，不重连
+    conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
+    QTRY_VERIFY_WITH_TIMEOUT(conn.ready(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(conn.fileChannelReady(), 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(fileReadyCount, 2, 3000);
+
+    conn.teardown();
+    QVERIFY(!conn.ready());
+    QVERIFY(!conn.fileChannelReady());
+    QTRY_COMPARE_WITH_TIMEOUT(host.fileChannelCount(), 0, 3000);
+    QTest::qWait(500);
+    QCOMPARE(fileReadyCount, 2);
+    QVERIFY(!conn.fileChannelReady());
+}
+
+// 对端取消发送（FILE_CANCEL）经文件通道到达：半截文件必须立刻从磁盘上清掉。
+// v8 及之前控制通道没有转发 FILE_CANCEL —— 取消后残file 会一直留在硬盘上直到超时。
+void TestClientConnection::fileCancelOnFileChannelRemovesPartialFile()
+{
+    lanrdp::HostServer host(QStringLiteral("secret"));
+    lanrdp::AuthBackoff::Config cfg;
+    cfg.baseDelayMs = 0;
+    cfg.maxDelayMs  = 0;
+    host.setBackoffConfig(cfg);
+    QVERIFY(host.listen(0, QHostAddress::LocalHost));
+
+    lanrdp::Session *controlPeer = nullptr;
+    lanrdp::Session *filePeer    = nullptr;
+    QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
+                     [&controlPeer](lanrdp::Session *control) { controlPeer = control; });
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelReady, &host,
+                     [&filePeer](lanrdp::Session *file, lanrdp::Session *) { filePeer = file; });
+
+    QTemporaryDir recvDir;
+    QVERIFY(recvDir.isValid());
+
+    lanrdp::ClientConnection conn;
+    conn.setReceiveDir(recvDir.path());
+    QSignalSpy finished(&conn, &lanrdp::ClientConnection::fileReceived);
+
+    conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
+    QTRY_VERIFY_WITH_TIMEOUT(conn.ready(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(conn.fileChannelReady(), 5000);
+    QTRY_VERIFY(controlPeer != nullptr);
+    QTRY_VERIFY(filePeer != nullptr);
+
+    // 先给操作权：入站文件受 hasToken_ 门控
+    lanrdp::Frame grant;
+    grant.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenGrant);
+    controlPeer->sendFrame(grant);
+    QTRY_VERIFY(conn.hasToken());
+
+    lanrdp::FileHeader header;
+    header.transferId = 77;
+    header.name       = QStringLiteral("半截.bin");
+    header.totalSize  = 4096;
+    filePeer->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::FileHeader),
+                        lanrdp::encodeFileHeader(header));
+
+    lanrdp::FileChunk chunk;
+    chunk.transferId = 77;
+    chunk.offset     = 0;
+    chunk.data       = QByteArray(128, 'p');
+    filePeer->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::FileChunk),
+                        lanrdp::encodeFileChunk(chunk));
+
+    // 半截文件已经落到接收目录（给取消一个有东西可清的现场）
+    QTRY_COMPARE_WITH_TIMEOUT(QDir(recvDir.path()).entryList(QDir::Files).size(), 1, 3000);
+    QCOMPARE(QDir(recvDir.path()).entryList(QDir::Files).first(), QStringLiteral("半截.bin"));
+
+    filePeer->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::FileCancel),
+                        lanrdp::encodeFileCancel(77));
+
+    QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 5000);
+    QVERIFY2(!finished.first().value(0).toBool(), "被取消的传输必须按失败结算");
+    QVERIFY2(finished.first().value(2).toString().contains(QStringLiteral("取消")),
+             qPrintable(finished.first().value(2).toString()));
+    QVERIFY2(QDir(recvDir.path()).entryList(QDir::Files).isEmpty(),
+             "取消后半截文件必须从磁盘清掉");
 
     conn.disconnectNow();
 }

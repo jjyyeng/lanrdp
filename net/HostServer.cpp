@@ -4,6 +4,7 @@
 #include "common/LanAddresses.h"
 #include "net/Auth.h"
 #include "net/Session.h"
+#include "protocol/FileChannel.h"
 
 #include <QDateTime>
 #include <QAbstractSocket>
@@ -270,9 +271,68 @@ void HostServer::removeSession(Session *session)
     // 不论认证成功还是中途断开 / 超时 / 被拒，会话离开时一定把 pending 记账清掉。
     pendingAuth_.removeAll(session);
 
+    // 票据随控制会话失效：控制端掉线后旧票据不能再用（文件通道重连必须走新会话）。
+    const QByteArray ticket = ownerTicket_.take(session);
+    if (!ticket.isEmpty())
+        ticketOwner_.remove(ticket);
+
+    // 控制会话离开 → 级联关闭它的文件通道。
+    // ⚠️ 必须在 emit clientDisconnected / deleteLater 之前做：fileChannelClosed 的
+    // 接收方（HostController）还要拿 control 指针做 abort / 清理，此刻它仍有效。
+    Session *file = fileOfControl_.take(session);
+    if (file) {
+        controlOfFile_.remove(file);
+        emit fileChannelClosed(file, session);
+        const bool connected = file->socket()
+                               && file->socket()->state() != QAbstractSocket::UnconnectedState;
+        if (connected) {
+            // 等 disconnected 信号回收；此时两只映射都已擦除，removeFileSession 不会再发信号。
+            file->socket()->disconnectFromHost();
+        } else {
+            removeFileSession(file);
+        }
+    }
+
     if (sessions_.removeAll(session) > 0)
         emit clientDisconnected(session);
     session->deleteLater();
+}
+
+// 文件通道会话离开（对端断开 / 控制断开级联 / 未绑定即失败）。幂等。
+// 绝不 emit clientDisconnected、不动 sessions_ —— 文件通道故障只影响文件本身。
+void HostServer::removeFileSession(Session *session)
+{
+    if (!session)
+        return;
+
+    pendingAuth_.removeAll(session);
+
+    Session *owner = nullptr;
+    const auto it = controlOfFile_.find(session);
+    if (it != controlOfFile_.end()) {
+        owner = it.value();
+        controlOfFile_.erase(it);
+        if (owner)
+            fileOfControl_.remove(owner);
+    }
+
+    if (owner)
+        emit fileChannelClosed(session, owner);
+
+    session->deleteLater();
+}
+
+Session *HostServer::fileSessionFor(Session *controlSession) const
+{
+    if (!controlSession)
+        return nullptr;
+    const auto it = fileOfControl_.constFind(controlSession);
+    return it == fileOfControl_.constEnd() ? nullptr : it.value();
+}
+
+int HostServer::fileChannelCount() const
+{
+    return static_cast<int>(controlOfFile_.size());
 }
 
 quint16 HostServer::port() const
@@ -341,14 +401,42 @@ void HostServer::onNewConnection()
         // 每个 Session 配一个握手器；握手器随 Session 一起销毁。
         AuthServer *auth = new AuthServer(password_, session);
         auth->setTimeoutMs(handshakeTimeoutMs_);
-        auth->attach(session);
 
-        // 满员拒绝：鉴权通过（口令正确）但会话数已满时，在回 OK 之前拦截。
+        // 协议 v9：HANDSHAKE_REQ 载荷决定角色（空 = 控制通道；33 B = 文件通道）。
+        // 文件角色必须绑定到一条在线控制会话的票据上；票据不对 / 角色非法 /
+        // 已有在线文件通道一律按 Binding 拒绝（不消耗控制端名额）。
+        auth->setHelloValidator([this](const QByteArray &payload) {
+            const auto hello = decodeHandshakeHello(payload);
+            if (!hello)
+                return false;
+            if (hello->role == HandshakeHello::Role::Control)
+                return true;
+
+            const auto it = ticketOwner_.constFind(hello->ticket);
+            if (it == ticketOwner_.constEnd())
+                return false;
+            Session *owner = it.value();
+            if (!owner || !sessions_.contains(owner))
+                return false;
+            if (fileOfControl_.contains(owner))
+                return false;   // 同一控制会话同时只允许一条文件通道
+            return true;
+        });
+
+        // 满员拒绝：控制通道在口令正确后、回 OK 之前拦截。
+        // 文件通道不占 maxClients_ 名额（绑定条件已在 helloValidator 里判过）。
         // ⚠️ 这条路径**不记账到退避** —— 否则攻击者用错误口令刷满名额
         // 就能把机主自己锁在门外（把限流变成 DoS 工具）。
-        auth->setAcceptGuard([this] { return sessions_.size() < maxClients_; });
+        auth->setAcceptGuard([this, auth] {
+            const auto hello = decodeHandshakeHello(auth->helloPayload());
+            if (hello && hello->role == HandshakeHello::Role::File)
+                return true;
+            return sessions_.size() < maxClients_;
+        });
 
-        connect(auth, &AuthServer::authenticated, this, [this](Session *s) {
+        auth->attach(session);
+
+        connect(auth, &AuthServer::authenticated, this, [this, auth](Session *s) {
             // 握手已出结论：不再算「未认证」，腾出 pending 名额。
             pendingAuth_.removeAll(s);
             // 握手阶段的小帧限制到此为止：之后是正常的画面 / 文件 / 音频帧。
@@ -356,30 +444,65 @@ void HostServer::onNewConnection()
             // 认证成功即清零该来源的失败计数（同 IP 的下一次尝试不再受罚）。
             backoff_.noteSuccess(s->socket() ? sourceIpKey(s->socket()->peerAddress())
                                              : QString());
+
+            const auto hello = decodeHandshakeHello(auth->helloPayload());
+            if (hello && hello->role == HandshakeHello::Role::File) {
+                // 绑定文件通道：再次核对票据与 owner（正常已被 helloValidator 挡住，
+                // 这里防「校验与绑定之间控制会话刚好离开」的竞态）。
+                const auto it = ticketOwner_.constFind(hello->ticket);
+                Session *owner = (it == ticketOwner_.constEnd()) ? nullptr : it.value();
+                if (!owner || !sessions_.contains(owner) || fileOfControl_.contains(owner)) {
+                    emit fileChannelRejected(s);
+                    if (s->socket())
+                        s->socket()->disconnectFromHost();
+                    return;
+                }
+                fileOfControl_.insert(owner, s);
+                controlOfFile_.insert(s, owner);
+                // ⚠️ 绝不把文件会话加入 sessions_（不计名额、不进画面/音频扇出）。
+                emit fileChannelReady(s, owner);
+                return;
+            }
+
             // 去重：即便 AuthServer 的闩被绕过，同一会话也绝不入池两次 ——
             // 入池两次会让它独占名额，且上层每接一次收帧 lambda 就多注入一次输入。
             if (sessions_.contains(s))
                 return;
             sessions_.append(s);
+
+            // 控制通道鉴权成功：下发一张 32 B 随机票据，供本会话的文件通道绑定。
+            const QByteArray ticket = auth::makeNonce();
+            ticketOwner_.insert(ticket, s);
+            ownerTicket_.insert(s, ticket);
+            s->sendFrame(static_cast<std::uint8_t>(FrameType::FileChannelTicket), ticket);
+
             emit clientAuthenticated(s);
         });
 
         connect(auth, &AuthServer::rejected, this,
-                [this](Session *s, AuthServer::RejectReason reason) {
+                [this, auth](Session *s, AuthServer::RejectReason reason) {
             // 只有「口令比对失败」才记账。满员被拒的原因现在由 AuthServer 显式告知
             // （acceptGuard 返回 false → Capacity），不再靠「池子还没满」反推 ——
             // 满员时来的错口令以前会被误判成容量拒绝，一笔失败都不记。
             if (reason == AuthServer::RejectReason::Password && s->socket())
                 backoff_.noteFailure(sourceIpKey(s->socket()->peerAddress()),
                                      QDateTime::currentMSecsSinceEpoch());
-            emit clientRejected(s);
-            // 口令错误：回 DENY 后立即断开，不占用监听资源。
+            // 非空 HANDSHAKE_REQ 载荷 = 文件通道尝试：只报 fileChannelRejected，
+            // 不触发 clientRejected（否则 UI 会把文件通道故障显示成「口令错误/已满」）。
+            if (auth->helloPayload().isEmpty())
+                emit clientRejected(s);
+            else
+                emit fileChannelRejected(s);
+            // 口令错误 / 被拒：回 DENY 后立即断开，不占用监听资源。
             if (s->socket())
                 s->socket()->disconnectFromHost();
         });
 
         connect(session, &Session::disconnected, this, [this, session]() {
-            removeSession(session);
+            if (controlOfFile_.contains(session))
+                removeFileSession(session);
+            else
+                removeSession(session);
         });
     }
 }

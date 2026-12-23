@@ -23,9 +23,12 @@ constexpr std::uint16_t kMagic    = 0x4C52;
 //        与取消传输帧（FILE_CANCEL 23：发送端中止在途文件，接收端立刻清理半截文件）。
 // **v8 = 远端光标两帧**（CURSOR_POS 24 / CURSOR_SHAPE 25：被控端把鼠标指针的
 //        可见性 + 位置 + 形状发给控制端叠加绘制；见 protocol/Cursor.h）。
+// **v9 = 文件通道拆分**（FILE_CHANNEL_TICKET 26：控制通道鉴权成功后下发 32 B 票据；
+//        控制端另起第二条 TCP，在 HANDSHAKE_REQ 载荷里声明文件角色 + 票据；
+//        CLIPBOARD_FILES 与 FILE_* 全部改走文件通道；见 protocol/FileChannel.h）。
 // v1 的「客户端先发 sha256 摘要」流程已废弃且被拒（tryParse 对不上版本直接 Invalid）。
 // 单二进制双角色、两端同时更新 ⇒ 无兼容负担（同心跳帧：本就要求同版本）。
-constexpr std::uint8_t  kVersion  = 8;
+constexpr std::uint8_t  kVersion  = 9;
 
 // 帧头固定 8 字节：
 // Magic[2]='LR' | Version[1] | Type[1] | PayloadLen[4, little-endian]
@@ -99,6 +102,10 @@ enum class FrameType : std::uint8_t
     // 桌面复制位图不含指针，指针走独立旁路（见 protocol/Cursor.h）。
     CursorPos          = 24,
     CursorShape        = 25,
+    // 文件通道票据（v9）：被控端在控制通道鉴权成功后下发一张 32 B 随机票据，
+    // 控制端另开第二条 TCP（文件通道）时在 HANDSHAKE_REQ 载荷里带上它完成绑定。
+    // 只在控制通道出现一次；文件通道只允许 CLIPBOARD_FILES / FILE_* 与握手帧。
+    FileChannelTicket  = 26,
 };
 
 // 从字节流前端解析一帧的结果

@@ -2345,11 +2345,16 @@ void TestMainWindowUi::fileTransferFollowsInputToken()
     MainWindow a(testLogPath());   // 甲：先连先得
     a.startConnect(QStringLiteral("127.0.0.1"), hostPort, QStringLiteral("secret"));
     QTRY_VERIFY(a.clientReady());
+    // 协议 v9：文件走独立的文件通道，等它就绪再发文件
+    QTRY_VERIFY_WITH_TIMEOUT(a.viewAt(0)->connection()
+                                 && a.viewAt(0)->connection()->fileChannelReady(), 5000);
     QTRY_VERIFY2(a.hasToken(), "先连上的控制端应当自动拿到输入令牌");
 
     MainWindow b(testLogPath());   // 乙：令牌已被甲占着
     b.startConnect(QStringLiteral("127.0.0.1"), hostPort, QStringLiteral("secret"));
     QTRY_VERIFY(b.clientReady());
+    QTRY_VERIFY_WITH_TIMEOUT(b.viewAt(0)->connection()
+                                 && b.viewAt(0)->connection()->fileChannelReady(), 5000);
     QVERIFY2(!b.hasToken(), "令牌已被甲持有，乙不该拿到");
 
     const QByteArray contentA = makeBytes(4 * 1024 * 1024 + 777);
@@ -2487,6 +2492,9 @@ void TestMainWindowUi::sendFileCliShutdownDeliversLargeFile()
     MainWindow client(testLogPath());
     client.startConnect(QStringLiteral("127.0.0.1"), hostPort, QStringLiteral("secret"));
     QTRY_VERIFY(client.clientReady());
+    // 协议 v9：等文件通道就绪（文件只走它）
+    QTRY_VERIFY_WITH_TIMEOUT(client.viewAt(0)->connection()
+                                 && client.viewAt(0)->connection()->fileChannelReady(), 5000);
 
     const QByteArray content = makeBytes(4 * 1024 * 1024 + 999);
     const QString    path    = writeFileInto(sendDir.path(), QStringLiteral("cli.bin"), content);
@@ -4526,6 +4534,8 @@ void TestMainWindowUi::sendCancelButtonCancelsTransfer()
     client.applySettings(cfg);
     client.startConnect(QStringLiteral("127.0.0.1"), hostPort, QStringLiteral("secret"));
     QTRY_VERIFY(client.clientReady());
+    QTRY_VERIFY_WITH_TIMEOUT(client.viewAt(0)->connection()
+                                 && client.viewAt(0)->connection()->fileChannelReady(), 5000);
 
     auto *cancel = client.findChild<QPushButton *>(QStringLiteral("sendCancelButton"));
     QVERIFY2(cancel, "状态栏应当有发送取消按钮 sendCancelButton");

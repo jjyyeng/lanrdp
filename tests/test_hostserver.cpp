@@ -10,6 +10,7 @@
 #include "net/Auth.h"
 #include "net/HostServer.h"
 #include "net/Session.h"
+#include "protocol/FileChannel.h"
 
 // 连接上限（默认 4，满员后在鉴权通过前拒绝）
 // 踢出接口（dropClient / dropAllClients）
@@ -54,6 +55,17 @@ private slots:
 
     // 拒绝原因必须显式传递：满员时来一条错口令，仍要算「口令错」进退避
     void wrongPasswordWhileFullStillCountsAsFailure();
+
+    // ---- 文件通道（协议 v9）----
+    void controlReceivesUniqueTicket();
+    void fileChannelBindsToControlWithoutJoiningSessions();
+    void invalidFileHelloRejectedAsBindingWithoutClientRejected();
+    void fileChannelWrongPasswordCountsBackoffAndEmitsFileRejected();
+    void duplicateFileChannelRejectedAndReconnectableAfterClose();
+    void controlDisconnectClosesOnlyItsOwnFileChannel();
+    void fileChannelDisconnectKeepsControlSession();
+    void dropAllClearsFileChannelsAndInvalidatesTickets();
+    void fileChannelRespectsPendingAuthCap();
 };
 
 namespace {
@@ -89,6 +101,55 @@ lanrdp::Session *serverSessionFor(lanrdp::HostServer &host, const QTcpSocket *cl
             return s;
     }
     return nullptr;
+}
+
+// 带自定义 HANDSHAKE_REQ 载荷发起连接（协议 v9：文件通道传 encodeFileChannelHello）。
+TestClient connectWithHello(quint16 port, const QByteArray &hello, const QString &password,
+                            bool *ok, bool *failed)
+{
+    TestClient c;
+    c.sock = new QTcpSocket();
+    c.sock->connectToHost(QHostAddress::LocalHost, port);
+    if (!c.sock->waitForConnected(3000))
+        return c;
+
+    c.session = new lanrdp::Session(c.sock);
+    c.auth    = new lanrdp::AuthClient(c.session, password);
+    if (ok)
+        QObject::connect(c.auth, &lanrdp::AuthClient::succeeded, c.auth, [ok]() { *ok = true; });
+    if (failed)
+        QObject::connect(c.auth, &lanrdp::AuthClient::failed, c.auth, [failed]() { *failed = true; });
+    c.auth->start(hello);
+    return c;
+}
+
+// 等控制通道收到服务端下发的 32 B 文件通道票据。
+QByteArray waitForTicket(lanrdp::Session *session, int timeoutMs = 3000)
+{
+    QByteArray ticket;
+    bool       got = false;
+    const auto conn = QObject::connect(
+        session, &lanrdp::Session::frameReceived, session, [&ticket, &got](const lanrdp::Frame &f) {
+            if (f.type == static_cast<std::uint8_t>(lanrdp::FrameType::FileChannelTicket)) {
+                ticket = f.payload;
+                got    = true;
+            }
+        });
+    QElapsedTimer timer;
+    timer.start();
+    while (!got && timer.elapsed() < timeoutMs)
+        QTest::qWait(10);
+    QObject::disconnect(conn);
+    return ticket;
+}
+
+void deleteClient(TestClient &c)
+{
+    delete c.auth;
+    c.auth = nullptr;
+    delete c.session;
+    c.session = nullptr;
+    c.sock    = nullptr;
 }
 
 } // namespace
@@ -830,6 +891,446 @@ void TestHostServer::defaultPolicyStillAcceptsLoopback()
 
     delete c.auth;
     delete c.session;
+}
+
+// ---------------------------------------------------------------------------
+// 文件通道（协议 v9）
+// ---------------------------------------------------------------------------
+
+// 控制端鉴权成功后收到 32 B 票据；两个控制端票据不同。
+void TestHostServer::controlReceivesUniqueTicket()
+{
+    lanrdp::HostServer host(QStringLiteral("pw"));
+    QVERIFY(host.listen(0));
+
+    TestClient a = connectClient(host.port());
+    QVERIFY(a.sock);
+    const QByteArray ta = waitForTicket(a.session);
+    QCOMPARE(ta.size(), int(lanrdp::kFileChannelTicketSize));
+
+    TestClient b = connectClient(host.port());
+    QVERIFY(b.sock);
+    const QByteArray tb = waitForTicket(b.session);
+    QCOMPARE(tb.size(), int(lanrdp::kFileChannelTicketSize));
+
+    QVERIFY2(ta != tb, "不同控制会话的票据不能相同");
+    QTRY_COMPARE(host.sessions().size(), 2);
+
+    deleteClient(a);
+    deleteClient(b);
+}
+
+// 带有效票据的文件连接绑定到控制会话；文件会话不进 sessions_（不占名额）。
+void TestHostServer::fileChannelBindsToControlWithoutJoiningSessions()
+{
+    lanrdp::HostServer host(QStringLiteral("pw"));
+    host.setMaxClients(1);   // 满员状态下文件通道仍须能绑定
+    QVERIFY(host.listen(0));
+
+    TestClient a = connectClient(host.port());
+    QVERIFY(a.sock);
+    const QByteArray ticket = waitForTicket(a.session);
+    QCOMPARE(ticket.size(), int(lanrdp::kFileChannelTicketSize));
+    QTRY_COMPARE(host.sessions().size(), 1);
+    lanrdp::Session *ctrl = serverSessionFor(host, a.sock);
+    QVERIFY(ctrl);
+
+    int              readyCount   = 0;
+    lanrdp::Session *readyFile    = nullptr;
+    lanrdp::Session *readyControl = nullptr;
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelReady,
+                     [&](lanrdp::Session *file, lanrdp::Session *control) {
+                         ++readyCount;
+                         readyFile    = file;
+                         readyControl = control;
+                     });
+
+    bool       fileOk     = false;
+    bool       fileFailed = false;
+    TestClient f = connectWithHello(host.port(), lanrdp::encodeFileChannelHello(ticket),
+                                    QStringLiteral("pw"), &fileOk, &fileFailed);
+    QVERIFY(f.sock);
+
+    QTRY_VERIFY_WITH_TIMEOUT(fileOk, 3000);
+    QTRY_COMPARE(readyCount, 1);
+    QVERIFY2(!fileFailed, "有效票据的文件通道不该被拒");
+    QCOMPARE(readyControl, ctrl);
+    QVERIFY(readyFile && readyFile != ctrl);
+    QCOMPARE(host.fileSessionFor(ctrl), readyFile);
+    QCOMPARE(host.fileChannelCount(), 1);
+    // 文件会话不入池、不占名额
+    QCOMPARE(host.sessions().size(), 1);
+    QVERIFY(!host.sessions().contains(readyFile));
+
+    deleteClient(f);
+    deleteClient(a);
+}
+
+// 票据不对 / 角色字节不对 / 载荷长度不对：一律 Binding 拒绝，且不触发 clientRejected、
+// 不记失败退避（口令是对的）。
+void TestHostServer::invalidFileHelloRejectedAsBindingWithoutClientRejected()
+{
+    lanrdp::HostServer host(QStringLiteral("pw"));
+    QVERIFY(host.listen(0));
+
+    int clientRejected = 0;
+    int fileRejected   = 0;
+    int ready          = 0;
+    QObject::connect(&host, &lanrdp::HostServer::clientRejected, [&]() { ++clientRejected; });
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelRejected, [&]() { ++fileRejected; });
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelReady,
+                     [&](lanrdp::Session *, lanrdp::Session *) { ++ready; });
+
+    // ① 错票据
+    {
+        bool       ok = false, failed = false;
+        TestClient f = connectWithHello(host.port(),
+                                        lanrdp::encodeFileChannelHello(QByteArray(32, 'X')),
+                                        QStringLiteral("pw"), &ok, &failed);
+        QVERIFY(f.sock);
+        QTRY_VERIFY_WITH_TIMEOUT(failed, 3000);
+        QVERIFY(!ok);
+        deleteClient(f);
+    }
+    // ② 角色字节非法
+    {
+        QByteArray bad(33, 'A');
+        bad[0] = char(0x02);
+        bool       ok = false, failed = false;
+        TestClient f = connectWithHello(host.port(), bad, QStringLiteral("pw"), &ok, &failed);
+        QVERIFY(f.sock);
+        QTRY_VERIFY_WITH_TIMEOUT(failed, 3000);
+        QVERIFY(!ok);
+        deleteClient(f);
+    }
+    // ③ 载荷长度不对
+    {
+        bool       ok = false, failed = false;
+        TestClient f = connectWithHello(host.port(), QByteArray(5, 'Z'), QStringLiteral("pw"),
+                                        &ok, &failed);
+        QVERIFY(f.sock);
+        QTRY_VERIFY_WITH_TIMEOUT(failed, 3000);
+        QVERIFY(!ok);
+        deleteClient(f);
+    }
+
+    QTRY_COMPARE(fileRejected, 3);
+    QCOMPARE(clientRejected, 0);
+    QCOMPARE(ready, 0);
+    QCOMPARE(host.fileChannelCount(), 0);
+    QVERIFY(host.sessions().isEmpty());
+    QCOMPARE(host.backoff().failureCount(QStringLiteral("127.0.0.1"),
+                                         QDateTime::currentMSecsSinceEpoch()),
+             0);
+}
+
+// 文件通道口令错误：只发 fileChannelRejected（不冒泡成 clientRejected），
+// 但仍按现有口径记一次口令失败退避。
+void TestHostServer::fileChannelWrongPasswordCountsBackoffAndEmitsFileRejected()
+{
+    lanrdp::HostServer host(QStringLiteral("pw"));
+    QVERIFY(host.listen(0));
+
+    TestClient a = connectClient(host.port());
+    QVERIFY(a.sock);
+    const QByteArray ticket = waitForTicket(a.session);
+    QCOMPARE(ticket.size(), int(lanrdp::kFileChannelTicketSize));
+    QTRY_COMPARE(host.sessions().size(), 1);
+
+    int clientRejected = 0;
+    int fileRejected   = 0;
+    QObject::connect(&host, &lanrdp::HostServer::clientRejected, [&]() { ++clientRejected; });
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelRejected, [&]() { ++fileRejected; });
+
+    bool       ok = false, failed = false;
+    TestClient f = connectWithHello(host.port(), lanrdp::encodeFileChannelHello(ticket),
+                                    QStringLiteral("wrong-pw"), &ok, &failed);
+    QVERIFY(f.sock);
+    QTRY_VERIFY_WITH_TIMEOUT(failed, 3000);
+    QTRY_COMPARE(fileRejected, 1);
+    QVERIFY(!ok);
+    QCOMPARE(clientRejected, 0);
+    QCOMPARE(host.fileChannelCount(), 0);
+    QCOMPARE(host.sessions().size(), 1);
+    QCOMPARE(host.backoff().failureCount(QStringLiteral("127.0.0.1"),
+                                         QDateTime::currentMSecsSinceEpoch()),
+             1);
+
+    deleteClient(f);
+    deleteClient(a);
+}
+
+// 同一控制会话第二条文件通道被 Binding 拒；第一条断开后同一票据可以重连。
+void TestHostServer::duplicateFileChannelRejectedAndReconnectableAfterClose()
+{
+    lanrdp::HostServer host(QStringLiteral("pw"));
+    QVERIFY(host.listen(0));
+
+    TestClient a = connectClient(host.port());
+    QVERIFY(a.sock);
+    const QByteArray ticket = waitForTicket(a.session);
+    QCOMPARE(ticket.size(), int(lanrdp::kFileChannelTicketSize));
+    QTRY_COMPARE(host.sessions().size(), 1);
+
+    int ready = 0, closed = 0, fileRejected = 0;
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelReady,
+                     [&](lanrdp::Session *, lanrdp::Session *) { ++ready; });
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelClosed,
+                     [&](lanrdp::Session *, lanrdp::Session *) { ++closed; });
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelRejected, [&]() { ++fileRejected; });
+
+    bool       ok1 = false, failed1 = false;
+    TestClient f1 = connectWithHello(host.port(), lanrdp::encodeFileChannelHello(ticket),
+                                     QStringLiteral("pw"), &ok1, &failed1);
+    QVERIFY(f1.sock);
+    QTRY_VERIFY_WITH_TIMEOUT(ok1, 3000);
+    QTRY_COMPARE(ready, 1);
+    QCOMPARE(host.fileChannelCount(), 1);
+
+    // 第二条（重复绑定）必须被拒
+    bool       ok2 = false, failed2 = false;
+    TestClient f2 = connectWithHello(host.port(), lanrdp::encodeFileChannelHello(ticket),
+                                     QStringLiteral("pw"), &ok2, &failed2);
+    QVERIFY(f2.sock);
+    QTRY_VERIFY_WITH_TIMEOUT(failed2, 3000);
+    QTRY_COMPARE(fileRejected, 1);
+    QVERIFY(!ok2);
+    QCOMPARE(ready, 1);
+    QCOMPARE(host.fileChannelCount(), 1);
+    deleteClient(f2);
+
+    // 第一条断开 → fileChannelClosed；同票据可重连
+    f1.sock->disconnectFromHost();
+    QTRY_COMPARE(closed, 1);
+    QTRY_COMPARE(host.fileChannelCount(), 0);
+
+    bool       ok3 = false, failed3 = false;
+    TestClient f3 = connectWithHello(host.port(), lanrdp::encodeFileChannelHello(ticket),
+                                     QStringLiteral("pw"), &ok3, &failed3);
+    QVERIFY(f3.sock);
+    QTRY_VERIFY_WITH_TIMEOUT(ok3, 3000);
+    QTRY_COMPARE(ready, 2);
+    QCOMPARE(host.fileChannelCount(), 1);
+    QVERIFY(!failed3);
+
+    deleteClient(f3);
+    deleteClient(f1);
+    deleteClient(a);
+}
+
+// 控制端 A 断开：只关 A 的文件通道；B 及其文件通道不受影响。
+void TestHostServer::controlDisconnectClosesOnlyItsOwnFileChannel()
+{
+    lanrdp::HostServer host(QStringLiteral("pw"));
+    QVERIFY(host.listen(0));
+
+    TestClient a = connectClient(host.port());
+    QVERIFY(a.sock);
+    const QByteArray ta = waitForTicket(a.session);
+    QCOMPARE(ta.size(), 32);
+    TestClient b = connectClient(host.port());
+    QVERIFY(b.sock);
+    const QByteArray tb = waitForTicket(b.session);
+    QCOMPARE(tb.size(), 32);
+    QTRY_COMPARE(host.sessions().size(), 2);
+
+    lanrdp::Session *ctrlA = serverSessionFor(host, a.sock);
+    lanrdp::Session *ctrlB = serverSessionFor(host, b.sock);
+    QVERIFY(ctrlA && ctrlB);
+
+    lanrdp::Session *fileA = nullptr, *fileB = nullptr;
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelReady,
+                     [&](lanrdp::Session *file, lanrdp::Session *control) {
+                         if (control == ctrlA)
+                             fileA = file;
+                         if (control == ctrlB)
+                             fileB = file;
+                     });
+    lanrdp::Session *closedFile = nullptr, *closedControl = nullptr;
+    int              closedCount = 0;
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelClosed,
+                     [&](lanrdp::Session *file, lanrdp::Session *control) {
+                         ++closedCount;
+                         closedFile    = file;
+                         closedControl = control;
+                     });
+
+    bool       okA = false, failA = false, okB = false, failB = false;
+    TestClient fa = connectWithHello(host.port(), lanrdp::encodeFileChannelHello(ta),
+                                     QStringLiteral("pw"), &okA, &failA);
+    TestClient fb = connectWithHello(host.port(), lanrdp::encodeFileChannelHello(tb),
+                                     QStringLiteral("pw"), &okB, &failB);
+    QTRY_VERIFY_WITH_TIMEOUT(okA, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(okB, 3000);
+    QTRY_COMPARE(host.fileChannelCount(), 2);
+    QVERIFY(fileA && fileB && fileA != fileB);
+    QCOMPARE(host.fileSessionFor(ctrlA), fileA);
+    QCOMPARE(host.fileSessionFor(ctrlB), fileB);
+
+    host.dropClient(ctrlA->id());
+
+    QTRY_COMPARE(host.sessions().size(), 1);
+    QTRY_COMPARE(host.fileChannelCount(), 1);
+    QTRY_COMPARE(closedCount, 1);
+    QCOMPARE(closedFile, fileA);
+    QCOMPARE(closedControl, ctrlA);
+    QVERIFY(host.sessions().contains(ctrlB));
+    QCOMPARE(host.fileSessionFor(ctrlB), fileB);
+    QCOMPARE(fb.sock->state(), QAbstractSocket::ConnectedState);
+
+    deleteClient(fb);
+    deleteClient(fa);
+    deleteClient(a);
+    deleteClient(b);
+}
+
+// 文件通道断开不得触发 clientDisconnected、不得把控制会话移出池；控制仍可用。
+void TestHostServer::fileChannelDisconnectKeepsControlSession()
+{
+    lanrdp::HostServer host(QStringLiteral("pw"));
+    QVERIFY(host.listen(0));
+
+    TestClient a = connectClient(host.port());
+    QVERIFY(a.sock);
+    const QByteArray ticket = waitForTicket(a.session);
+    QCOMPARE(ticket.size(), 32);
+    QTRY_COMPARE(host.sessions().size(), 1);
+    lanrdp::Session *ctrl = serverSessionFor(host, a.sock);
+    QVERIFY(ctrl);
+
+    int clientDisconnected = 0;
+    int fileClosed         = 0;
+    QObject::connect(&host, &lanrdp::HostServer::clientDisconnected,
+                     [&]() { ++clientDisconnected; });
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelClosed,
+                     [&](lanrdp::Session *, lanrdp::Session *) { ++fileClosed; });
+
+    bool       ok = false, failed = false;
+    TestClient f = connectWithHello(host.port(), lanrdp::encodeFileChannelHello(ticket),
+                                    QStringLiteral("pw"), &ok, &failed);
+    QVERIFY(f.sock);
+    QTRY_VERIFY_WITH_TIMEOUT(ok, 3000);
+    QTRY_COMPARE(host.fileChannelCount(), 1);
+
+    f.sock->disconnectFromHost();
+
+    QTRY_COMPARE(fileClosed, 1);
+    QTRY_COMPARE(host.fileChannelCount(), 0);
+    QVERIFY(host.fileSessionFor(ctrl) == nullptr);
+    QCOMPARE(clientDisconnected, 0);
+    QCOMPARE(host.sessions().size(), 1);
+    QVERIFY(host.sessions().contains(ctrl));
+    QCOMPARE(a.sock->state(), QAbstractSocket::ConnectedState);
+
+    deleteClient(f);
+    deleteClient(a);
+}
+
+// dropAllClients 后文件映射清空、票据全部失效（旧票据不能再绑定）。
+void TestHostServer::dropAllClearsFileChannelsAndInvalidatesTickets()
+{
+    lanrdp::HostServer host(QStringLiteral("pw"));
+    QVERIFY(host.listen(0));
+
+    TestClient a = connectClient(host.port());
+    QVERIFY(a.sock);
+    const QByteArray ta = waitForTicket(a.session);
+    TestClient b = connectClient(host.port());
+    QVERIFY(b.sock);
+    const QByteArray tb = waitForTicket(b.session);
+    QCOMPARE(ta.size(), 32);
+    QCOMPARE(tb.size(), 32);
+    QTRY_COMPARE(host.sessions().size(), 2);
+
+    bool       okA = false, failA = false, okB = false, failB = false;
+    TestClient fa = connectWithHello(host.port(), lanrdp::encodeFileChannelHello(ta),
+                                     QStringLiteral("pw"), &okA, &failA);
+    TestClient fb = connectWithHello(host.port(), lanrdp::encodeFileChannelHello(tb),
+                                     QStringLiteral("pw"), &okB, &failB);
+    QTRY_VERIFY_WITH_TIMEOUT(okA, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(okB, 3000);
+    QTRY_COMPARE(host.fileChannelCount(), 2);
+
+    int closed = 0;
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelClosed,
+                     [&](lanrdp::Session *, lanrdp::Session *) { ++closed; });
+
+    host.dropAllClients();
+
+    QTRY_COMPARE(host.sessions().size(), 0);
+    QTRY_COMPARE(host.fileChannelCount(), 0);
+    QCOMPARE(closed, 2);
+
+    // 旧票据必须失效（控制会话走了 ⇒ 票表已清）
+    int fileRejected = 0;
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelRejected, [&]() { ++fileRejected; });
+    bool       okOld = false, failOld = false;
+    TestClient fOld = connectWithHello(host.port(), lanrdp::encodeFileChannelHello(ta),
+                                       QStringLiteral("pw"), &okOld, &failOld);
+    QVERIFY(fOld.sock);
+    QTRY_VERIFY_WITH_TIMEOUT(failOld, 3000);
+    QTRY_COMPARE(fileRejected, 1);
+    QVERIFY(!okOld);
+    QCOMPARE(host.fileChannelCount(), 0);
+
+    deleteClient(fOld);
+    deleteClient(fa);
+    deleteClient(fb);
+    deleteClient(a);
+    deleteClient(b);
+}
+
+// 未认证连接上限对文件通道握手同样生效：不能被第二条连接绕过。
+void TestHostServer::fileChannelRespectsPendingAuthCap()
+{
+    lanrdp::HostServer host(QStringLiteral("pw"));
+    host.setMaxPendingAuth(1);
+    QVERIFY(host.listen(0));
+
+    TestClient a = connectClient(host.port());
+    QVERIFY(a.sock);
+    const QByteArray ticket = waitForTicket(a.session);
+    QCOMPARE(ticket.size(), 32);
+    QTRY_COMPARE(host.sessions().size(), 1);
+    QTRY_COMPARE(host.pendingAuthCount(), 0);
+
+    // 占满唯一的 pending 名额（连上但不握手）
+    QTcpSocket idle;
+    idle.connectToHost(QHostAddress::LocalHost, host.port());
+    QVERIFY(idle.waitForConnected(3000));
+    QTRY_COMPARE(host.pendingAuthCount(), 1);
+
+    int  ready = 0;
+    QObject::connect(&host, &lanrdp::HostServer::fileChannelReady,
+                     [&](lanrdp::Session *, lanrdp::Session *) { ++ready; });
+
+    bool ok = false, failed = false;
+    QTcpSocket *fs = new QTcpSocket();
+    fs->connectToHost(QHostAddress::LocalHost, host.port());
+    const bool connected = fs->waitForConnected(1000);
+    lanrdp::Session     *fsess = nullptr;
+    lanrdp::AuthClient  *fauth = nullptr;
+    if (connected) {
+        fsess = new lanrdp::Session(fs);
+        fauth = new lanrdp::AuthClient(fsess, QStringLiteral("pw"));
+        QObject::connect(fauth, &lanrdp::AuthClient::succeeded, [&ok]() { ok = true; });
+        QObject::connect(fauth, &lanrdp::AuthClient::failed, [&failed]() { failed = true; });
+        fauth->start(lanrdp::encodeFileChannelHello(ticket));
+    } else {
+        delete fs;
+        fs = nullptr;
+    }
+
+    QTest::qWait(500);
+    QVERIFY2(!ok, "pending 名额已满时文件通道不该握手成功");
+    QCOMPARE(ready, 0);
+    QCOMPARE(host.fileChannelCount(), 0);
+    QCOMPARE(host.pendingAuthCount(), 1);
+    Q_UNUSED(failed);
+
+    delete fauth;
+    delete fsess;
+    deleteClient(a);
 }
 
 QTEST_GUILESS_MAIN(TestHostServer)
