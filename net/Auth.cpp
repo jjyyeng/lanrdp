@@ -5,6 +5,7 @@
 
 #include <QCryptographicHash>
 #include <QMessageAuthenticationCode>
+#include <QPasswordDigestor>
 #include <QRandomGenerator>
 #include <QTcpSocket>
 #include <QTimer>
@@ -33,8 +34,11 @@ QByteArray makeNonce()
 
 QByteArray computeResponse(const QString &password, const QByteArray &nonce)
 {
-    return QMessageAuthenticationCode::hash(nonce, password.toUtf8(),
-                                           QCryptographicHash::Sha256);
+    // 协议 v10：先做口令 KDF（PBKDF2-HMAC-SHA256，salt = 本次 nonce），
+    // 再用派生密钥对 nonce 做 HMAC。每次猜口令都要付 kKdfIterations 次迭代。
+    const QByteArray derived = QPasswordDigestor::deriveKeyPbkdf2(
+        QCryptographicHash::Sha256, password.toUtf8(), nonce, kKdfIterations, 32);
+    return QMessageAuthenticationCode::hash(nonce, derived, QCryptographicHash::Sha256);
 }
 
 bool verifyResponse(const QByteArray &response, const QString &expectedPassword,
@@ -174,7 +178,7 @@ void AuthClient::start(const QByteArray &helloPayload)
 
         if (f.type == static_cast<std::uint8_t>(FrameType::HandshakeChallenge)) {
             // 拿到 nonce 才回响应 —— 客户端**不再**发送任何口令派生摘要作为「请求」，
-            // 线上唯一与口令有关的东西就是这一次性 HMAC。
+            // 线上唯一与口令有关的东西就是这一次性（v10 起经 KDF 派生的）HMAC。
             //
             // 同一个 nonce 只回一次：服务端理论上只发一帧 CHALLENGE，但万一重复到达，
             // 回两份响应会让服务端先按第一份判、再把第二份当新请求，徒增歧义。

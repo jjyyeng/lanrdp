@@ -1377,6 +1377,9 @@ void TestClientConnection::sendTextSendsInputText()
 
     conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
     QTRY_VERIFY(conn.ready());
+    // 等文件通道也握手完（v10 KDF 下它比控制通道晚 ~240 ms）—— 否则它后续的
+    // 「就绪」日志会插到下面 logs.last() 检查之前，让断言随调度抖动。
+    QTRY_VERIFY_WITH_TIMEOUT(conn.fileChannelReady(), 5000);
     QTRY_VERIFY(peer != nullptr);
     QTRY_COMPARE(tokenRequests, 1);   // 连上后自动申请一次
 

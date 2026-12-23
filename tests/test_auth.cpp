@@ -2,6 +2,7 @@
 
 #include <QCryptographicHash>
 #include <QMessageAuthenticationCode>
+#include <QPasswordDigestor>
 #include <QSet>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -26,7 +27,8 @@ private slots:
 
     // 挑战-响应：nonce 新鲜度 / HMAC 构造 / 重放必须失败
     void challengeNonceIsFreshPerConnection();
-    void responseIsHmacOfPasswordAndNonce();
+    void responseIsHmacOfPbkdf2KeyAndNonce();
+    void legacyBareHmacResponseIsRejected();
     void replayingOldResponseIsRejected();
     void duplicateResponseDoesNotAuthenticateTwice();
 
@@ -164,17 +166,21 @@ void TestAuth::challengeNonceIsFreshPerConnection()
     }
 }
 
-// 响应 = HMAC-SHA256(key = 口令 UTF-8, msg = nonce)。
-// 期望值用 QMessageAuthenticationCode 独立算一遍（不调用被测函数），
-// 否则就是「自己实现对自己」，什么都证明不了。
-void TestAuth::responseIsHmacOfPasswordAndNonce()
+// 响应（协议 v10）= HMAC-SHA256(key = PBKDF2-HMAC-SHA256(口令, salt=nonce, N), msg = nonce)。
+// 期望值直接用 Qt 的 QPasswordDigestor + QMessageAuthenticationCode 独立算一遍
+// （不调用被测 computeResponse；N 写字面量钉死协议参数），否则证明不了什么。
+void TestAuth::responseIsHmacOfPbkdf2KeyAndNonce()
 {
+    QCOMPARE(lanrdp::auth::kKdfIterations, 100000);
+
     const QString    password = QStringLiteral("s3cret");
     const QByteArray nonce =
         QByteArray::fromHex("00112233445566778899aabbccddeeff"
                             "0123456789abcdef0123456789abcdef");
+    const QByteArray derived = QPasswordDigestor::deriveKeyPbkdf2(
+        QCryptographicHash::Sha256, password.toUtf8(), nonce, 100000, 32);
     const QByteArray expected =
-        QMessageAuthenticationCode::hash(nonce, password.toUtf8(), QCryptographicHash::Sha256);
+        QMessageAuthenticationCode::hash(nonce, derived, QCryptographicHash::Sha256);
 
     const QByteArray actual = lanrdp::auth::computeResponse(password, nonce);
 
@@ -184,6 +190,19 @@ void TestAuth::responseIsHmacOfPasswordAndNonce()
     QVERIFY(!lanrdp::auth::verifyResponse(expected, QStringLiteral("wrong"), nonce));
     // 同一个正确响应配一个**新 nonce** 必须失效 —— 这正是重放被挡住的地方。
     QVERIFY(!lanrdp::auth::verifyResponse(expected, password, lanrdp::auth::makeNonce()));
+}
+
+// v9 的裸 HMAC（不经过 KDF）响应不能再通过：这既钉死「KDF 真的生效」，
+// 也说明版本号必须升（两端混跑会表现为「口令不对」而不是静默兼容）。
+void TestAuth::legacyBareHmacResponseIsRejected()
+{
+    const QString    password = QStringLiteral("s3cret");
+    const QByteArray nonce    = lanrdp::auth::makeNonce();
+    const QByteArray legacy =
+        QMessageAuthenticationCode::hash(nonce, password.toUtf8(), QCryptographicHash::Sha256);
+
+    QVERIFY(!lanrdp::auth::verifyResponse(legacy, password, nonce));
+    QVERIFY(lanrdp::auth::computeResponse(password, nonce) != legacy);
 }
 
 // 端到端重放：正常握手一次，录下服务端发出的 challenge；

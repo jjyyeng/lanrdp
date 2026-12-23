@@ -3,13 +3,13 @@
 #include "protocol/FileChannel.h"
 #include "protocol/Frame.h"
 
-// 协议 v9：文件通道握手载荷编解码 + FILE_CHANNEL_TICKET 帧 + 帧分类边界。
+// 协议 v9 文件通道 + v10 口令 KDF：文件通道握手载荷编解码 + FILE_CHANNEL_TICKET 帧 + 帧分类边界。
 class TestFileChannel : public QObject
 {
     Q_OBJECT
 
 private slots:
-    void versionIsNine();
+    void versionIsTen();
     void emptyHandshakeReqDecodesAsControl();
     void fileHelloRoundTrips();
     void rejectsMalformedHello();
@@ -21,9 +21,10 @@ private slots:
     void ticketFrameIsNotFileRelated();
 };
 
-void TestFileChannel::versionIsNine()
+void TestFileChannel::versionIsTen()
 {
-    QCOMPARE(lanrdp::kVersion, quint8(9));
+    // v9 文件通道 / v10 口令 KDF；帧类型 26 保持不变。
+    QCOMPARE(lanrdp::kVersion, quint8(10));
     QCOMPARE(static_cast<std::uint8_t>(lanrdp::FrameType::FileChannelTicket), std::uint8_t(26));
 }
 
@@ -96,7 +97,7 @@ void TestFileChannel::fileChannelTicketFrameRoundTrips()
     f.payload = ticket;
 
     const QByteArray wire = f.serialize();
-    QCOMPARE(quint8(wire.at(2)), quint8(9));
+    QCOMPARE(quint8(wire.at(2)), quint8(lanrdp::kVersion));
 
     const auto parsed = lanrdp::Frame::parse(wire);
     QVERIFY(parsed.has_value());

@@ -26,9 +26,11 @@ constexpr std::uint16_t kMagic    = 0x4C52;
 // **v9 = 文件通道拆分**（FILE_CHANNEL_TICKET 26：控制通道鉴权成功后下发 32 B 票据；
 //        控制端另起第二条 TCP，在 HANDSHAKE_REQ 载荷里声明文件角色 + 票据；
 //        CLIPBOARD_FILES 与 FILE_* 全部改走文件通道；见 protocol/FileChannel.h）。
+// **v10 = 口令 KDF**（挑战-响应改用 PBKDF2-HMAC-SHA256 派生密钥后再 HMAC nonce，
+//        帧格式不变；只为了让新旧端硬判不混跑，必须升版本；见 net/Auth.h）。
 // v1 的「客户端先发 sha256 摘要」流程已废弃且被拒（tryParse 对不上版本直接 Invalid）。
 // 单二进制双角色、两端同时更新 ⇒ 无兼容负担（同心跳帧：本就要求同版本）。
-constexpr std::uint8_t  kVersion  = 9;
+constexpr std::uint8_t  kVersion  = 10;
 
 // 帧头固定 8 字节：
 // Magic[2]='LR' | Version[1] | Type[1] | PayloadLen[4, little-endian]

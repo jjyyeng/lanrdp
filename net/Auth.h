@@ -17,6 +17,12 @@ namespace auth {
 // nonce 长度（字节）。挑战-响应的挑战值固定这么长。
 constexpr int kNonceSize = 32;
 
+// 口令 KDF（PBKDF2-HMAC-SHA256）迭代次数（协议 v10）。
+// 实测本机 Release：10 万次约 120 ms（握手超时 10 s，空间很宽）；
+// 同时每次错误握手服务端也要付这份计算，别随意调大（有 pendingAuth 上限 +
+// 10 s 超时 + 按源 IP 退避兜底）。改它必须同步升协议版本（两端同换）。
+constexpr int kKdfIterations = 100000;
+
 // 口令 -> sha256 原始摘要（固定 32 字节）。
 QByteArray hashPassword(const QString &password);
 
@@ -25,8 +31,11 @@ QByteArray hashPassword(const QString &password);
 // 每个连接、每一轮都必须重新生成，否则重放防护形同虚设。
 QByteArray makeNonce();
 
-// 计算挑战响应：HMAC-SHA256(key = 口令的 UTF-8 字节, message = nonce)。
-// 注意 key 用的是**口令原文**，不是 sha256 摘要。
+// 计算挑战响应（协议 v10）：
+//   key      = PBKDF2-HMAC-SHA256(口令 UTF-8, salt = nonce, kKdfIterations, 32)
+//   response = HMAC-SHA256(key, message = nonce)
+// 离线穷举每猜一个口令要付 N 次迭代；salt 取本次 nonce ⇒ 挑战帧格式不变。
+// ⚠️ 算法/迭代次数属于协议：改动必须升 kVersion（否则新旧端会表现为「口令不对」）。
 QByteArray computeResponse(const QString &password, const QByteArray &nonce);
 
 // 校验响应（定长摘要逐字节异或的常量时间实现，与 verifyRequest 同构）。
@@ -113,8 +122,8 @@ private:
     int          timeoutMs_    = 10000;
 };
 
-// 客户端侧握手（挑战-响应）：发一帧空 HANDSHAKE_REQ 声明 + 发起，
-// 等服务端 CHALLENGE，回 HMAC-SHA256(口令, nonce)，再等 OK / DENY。
+// 客户端侧握手（挑战-响应）：发一帧 HANDSHAKE_REQ（v9 起可带角色/票据载荷）声明 + 发起，
+// 等服务端 CHALLENGE，回按 v10 KDF 计算的响应（见 computeResponse），再等 OK / DENY。
 class AuthClient : public QObject
 {
     Q_OBJECT
