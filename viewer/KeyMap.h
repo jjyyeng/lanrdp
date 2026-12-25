@@ -31,7 +31,9 @@ struct KeyMapping
 // ⚠️ 左右分不出来是 `nativeVirtualKey()` 的锅：真键盘按下左 Ctrl 与右 Ctrl，
 //    `nativeVirtualKey()` **都**是 0x0011（Alt 都是 0x0012、Win 都是 0x005B），
 //    拿它判左右永远判不出来（实测）。
-//    可靠信号只有 `nativeScanCode()`：右侧 Ctrl / Alt / Win 带 0xE0 前缀。
+//    可靠信号只有 `nativeScanCode()`：右侧 Ctrl / Alt 带 0xE0 前缀；
+//    ⚠️ Win 是个例外 —— 左右 Win **都**是扩展键（E0 5B / E0 5C），不能按 0xE0 前缀
+//       判左右，必须看扫描码低字节（0x5C 才是右 Win）。
 //
 // 右侧的处理方式（均经实机注入验证）：
 //   · 右 Ctrl / 右 Alt：仍发通用码，但**必须**置扩展位（裸发会落到左边）；

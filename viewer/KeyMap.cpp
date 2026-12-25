@@ -173,9 +173,12 @@ KeyMapping mapKeyEvent(int qtKey, Qt::KeyboardModifiers mods, quint32 nativeScan
         return map;
 
     case Qt::Key_Meta:
-        // 「VK_LWIN + 扩展位」实测仍是左 Win ⇒ 右 Win 只能换码
-        map.vk       = rightSide ? 0x5C : 0x5B;
-        map.extended = rightSide;
+        // ⚠️ 左右 Win 都是扩展键（扫描码 E0 5B / E0 5C）—— 不能按 0xE0 前缀判左右：
+        // 真机左 Win 的 nativeScanCode 也带 0xE000，会被误判成右 Win 发成 VK_RWIN
+        //（2026-12-25 真机冒烟日志 `vk=0x5c ext=1` 撞到）。看扫描码低字节：0x5C 才是右 Win。
+        // 「VK_LWIN + 扩展位」实测仍是左 Win ⇒ 右 Win 只能换码。
+        map.vk       = ((nativeScanCode & 0xFFu) == 0x5Cu) ? 0x5C : 0x5B;
+        map.extended = (map.vk == 0x5C);
         return map;
 
     case Qt::Key_Shift:

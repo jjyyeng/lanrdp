@@ -224,6 +224,12 @@ void TestKeyMap::mapsRightSideWinAndShift()
     QCOMPARE(lwin.vk, quint16(0x5B));
     QVERIFY(!lwin.extended);
 
+    // 真机左 Win 的 nativeScanCode 也带 0xE0（扩展键扫描码 E0 5B）：
+    // 不能按 0xE0 前缀判左右，否则左 Win 会被误判成右 Win 发成 VK_RWIN
+    const lanrdp::KeyMapping lwinExt = mapKeyEvent(Qt::Key_Meta, Qt::NoModifier, 0xE05B);
+    QCOMPARE(lwinExt.vk, quint16(0x5B));
+    QVERIFY(!lwinExt.extended);
+
     const lanrdp::KeyMapping rwin = mapKeyEvent(Qt::Key_Meta, Qt::NoModifier, 0xE05C);
     QCOMPARE(rwin.vk, quint16(0x5C));       // VK_RWIN
     QVERIFY(rwin.extended);

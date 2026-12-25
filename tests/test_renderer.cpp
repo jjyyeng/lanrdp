@@ -48,6 +48,8 @@ private slots:
     void unmappedKeyAutoRepeatBubblesLikeFirstPress();
     // 长按重复：按下等 500 ms 后由本控件定时器持续发重复 KeyDown，松开 / 补发抬起即停
     void holdingKeyRepeatsUntilReleased();
+    // 修饰键（Win / Ctrl / Alt / Shift）长按不连发：真实键盘无重复；Win 连发会让远端开始菜单乱弹
+    void modifierKeysDoNotRepeat();
     // Windows 自动重复会先补发 isAutoRepeat 的 KeyRelease：不得当成松手掐断连发
     void autoRepeatReleaseDoesNotStopKeyRepeat();
     void disablingInputStopsKeyRepeat();
@@ -419,6 +421,47 @@ void TestRenderer::disablingInputStopsKeyRepeat()
     const int atDisable = keys.count();
     QTest::qWait(200);
     QCOMPARE(keys.count(), atDisable);
+}
+
+// 真机 2026-12-25：按住左 Win 1.9 s 被连发 30 次 Win 按下，被控端开始菜单乱弹。
+// 修饰键（Win / Ctrl / Alt / Shift）长按本就没有自动重复，一律不进连发定时器。
+void TestRenderer::modifierKeysDoNotRepeat()
+{
+    lanrdp::ScreenRenderer renderer;
+    primeRenderer(renderer);
+
+    QSignalSpy keys(&renderer, &lanrdp::ScreenRenderer::keyChanged);
+
+    // 左 Win：真机 nativeScanCode 带 0xE0（E0 5B），仍应映射成 VK_LWIN 0x5B
+    QKeyEvent winPress(QEvent::KeyPress, Qt::Key_Meta, Qt::MetaModifier, 0xE05B, 0x5B, 0);
+    QCoreApplication::sendEvent(&renderer, &winPress);
+    QCOMPARE(keys.count(), 1);
+    QCOMPARE(keys.at(0).at(0).toInt(), 0x5B);
+
+    QTest::qWait(700);   // 超过 500 ms 起始延迟，也不能出现重复 KeyDown
+    QCOMPARE(keys.count(), 1);
+
+    QKeyEvent winRelease(QEvent::KeyRelease, Qt::Key_Meta, Qt::NoModifier, 0xE05B, 0x5B, 0);
+    QCoreApplication::sendEvent(&renderer, &winRelease);
+    QCOMPARE(keys.count(), 2);
+    QCOMPARE(keys.last().at(1).toBool(), false);
+
+    // Ctrl 同理：按下只发一次，等过起始延迟也没有重复
+    keys.clear();
+    QKeyEvent ctrlPress(QEvent::KeyPress, Qt::Key_Control, Qt::ControlModifier);
+    QCoreApplication::sendEvent(&renderer, &ctrlPress);
+    QCOMPARE(keys.count(), 1);
+    QCOMPARE(keys.at(0).at(0).toInt(), 0x11);
+    QTest::qWait(700);
+    QCOMPARE(keys.count(), 1);
+    QKeyEvent ctrlRelease(QEvent::KeyRelease, Qt::Key_Control, Qt::NoModifier);
+    QCoreApplication::sendEvent(&renderer, &ctrlRelease);
+
+    // 松开修饰键后普通键照常连发（连发机制本身没被关掉）
+    keys.clear();
+    QKeyEvent aPress(QEvent::KeyPress, Qt::Key_A, Qt::NoModifier);
+    QCoreApplication::sendEvent(&renderer, &aPress);
+    QTRY_VERIFY_WITH_TIMEOUT(keys.count() >= 2, 1200);
 }
 
 void TestRenderer::releaseAllPressedIsIdempotent()

@@ -61,6 +61,29 @@ int alternateVk(int vk)
     }
 }
 
+// 修饰键（Shift / Ctrl / Alt / Win，含左右变体）不参与长按连发：
+// 真实键盘按住它们不会产生自动重复；给 Win 发重复更会让被控端不停收到 Win 按下
+//（开始菜单乱弹、Win 快捷键反复触发，2026-12-25 真机日志 `vk=0x5c` 连发 30 次）。
+bool isModifierVk(std::uint16_t vk)
+{
+    switch (vk) {
+    case 0x10:   // VK_SHIFT
+    case 0x11:   // VK_CONTROL
+    case 0x12:   // VK_MENU（Alt）
+    case 0x5B:   // VK_LWIN
+    case 0x5C:   // VK_RWIN
+    case 0xA0:   // VK_LSHIFT
+    case 0xA1:   // VK_RSHIFT
+    case 0xA2:   // VK_LCONTROL
+    case 0xA3:   // VK_RCONTROL
+    case 0xA4:   // VK_LMENU
+    case 0xA5:   // VK_RMENU
+        return true;
+    default:
+        return false;
+    }
+}
+
 } // namespace
 
 // 长按重复：起始延迟（按住多久开始连发）与连发间隔（约 30 次/秒）。
@@ -633,7 +656,9 @@ bool ScreenRenderer::handleKeyEvent(QKeyEvent *event, bool pressed)
 
     pressedKeys_.insert(token);
     emit keyChanged(static_cast<int>(vk), true, map.extended);
-    beginKeyRepeat(token, vk, map.extended);
+    // 修饰键只按下 / 抬起各发一次，不进连发定时器（见 isModifierVk）。
+    if (!isModifierVk(vk))
+        beginKeyRepeat(token, vk, map.extended);
     return true;
 }
 
