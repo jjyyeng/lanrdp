@@ -414,8 +414,11 @@ MainWindow::MainWindow(const QString &logFilePath, const QString &sessionFilePat
                 hostSendingFiles_ = false;
                 updateSendCancelButton();
                 if (ok) {
-                    log(QStringLiteral("文件已发送并校验通过：%1").arg(path));
-                    setStatusText(tr("文件已发给对方：%1").arg(QFileInfo(path).fileName()));
+                    // 发送端只能确认「按下发完了 + 本地 sha256 已算出」；对端是否写入、
+                    // 校验是否通过**不回传**（11:06 真机曾出现对端 4 次「拒绝访问」而这里照报
+                    // 校验通过）。文案别写成「校验通过」——彻底修见 HANDOFF §7.0 的回执帧项。
+                    log(QStringLiteral("文件已发出：%1（对端是否写入 / 校验通过不回传）").arg(path));
+                    setStatusText(tr("文件已发出：%1").arg(QFileInfo(path).fileName()));
                     // 发完才算「这批处理过了」，否则同一批会一直挂在待发状态
                     //（被控端没有那颗按钮，留着也没处点）。
                     if (clipboardSync_)
@@ -2208,8 +2211,11 @@ void MainWindow::wireConnection(lanrdp::RemoteView *view)
                 endProgress(sendProgress_);
                 updateSendCancelButton();
                 if (ok) {
-                    log(QStringLiteral("文件已送达：%1").arg(QFileInfo(path).fileName()));
-                    setStatusText(tr("文件发送完成"));
+                    // 与另一条发送路径同一口径：只确认「已发出」，不声称对端已校验通过
+                    //（对端落盘 / 校验结果不回传，彻底修见 HANDOFF §7.0 回执帧项）。
+                    log(QStringLiteral("文件已发出：%1（对端是否写入 / 校验通过不回传）")
+                            .arg(QFileInfo(path).fileName()));
+                    setStatusText(tr("文件已发出：%1").arg(QFileInfo(path).fileName()));
                 } else if (message == QStringLiteral("已取消发送")) {
                     log(QStringLiteral("已取消发送文件"));
                     setStatusText(tr("已取消发送文件"));

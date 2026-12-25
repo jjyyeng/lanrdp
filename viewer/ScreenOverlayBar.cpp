@@ -40,6 +40,12 @@ ScreenOverlayBar::ScreenOverlayBar(QWidget *parent)
     setFixedHeight(kBarHeight);
     setAutoFillBackground(false);   // 自己画（半透明），不走 palette
 
+    // 条必须自带可见光标。控制对方时画面控件会把光标设成 BlankCursor（远端光标
+    // 画在画面里，系统箭头要藏掉），而条是画面控件的子控件 —— 不显式设就**继承**
+    // BlankCursor ⇒ 鼠标移到条上光标消失，按钮像盲点（没连被控端时画面控件是普通
+    // 箭头，所以只在连接状态下出现）。条上全是本地按钮，始终用普通箭头。
+    setCursor(Qt::ArrowCursor);
+
     // 「点条 = 点远端」的第二道保险（第一道是下面那组事件覆写里显式 accept）。
     // 单靠这个属性也能拦住鼠标冒泡，但键盘事件不受它管，所以两者都写。
     setAttribute(Qt::WA_NoMousePropagation, true);

@@ -106,6 +106,7 @@ private slots:
     void overlayBarGeometryIsPure();
     void overlayBarSitsOnTopOfScreen();
     void overlayBarButtonsFitInBar();
+    void overlayBarKeepsLocalCursorOverBlankScreen();
     void emptyStateGivesBothEntrances();
     // 空格的出口：多余的空格不想要了，条上【关闭】能关掉（唯一的空格不给出口）
     void emptyCellCanBeClosed();
@@ -422,6 +423,38 @@ void TestMainWindowUi::overlayBarSitsOnTopOfScreen()
     // 不能被设成「鼠标穿透」—— 那等于把条上的点击又让回给画面控件了
     QVERIFY2(!bar->testAttribute(Qt::WA_TransparentForMouseEvents),
              "悬浮条不能鼠标穿透，否则条上的点击会落到画面控件上");
+}
+
+// 控制对方时远端光标是**画在画面里**的，画面控件会把自己的光标设成 BlankCursor 把系统箭头藏掉。
+// 条挂在画面控件之下 ⇒ 没有自己的光标时会**继承** BlankCursor ⇒ 鼠标移到条上光标消失，
+// 按钮像盲点（没有连接被控端时画面控件是普通箭头，所以看起来「只有连着才消失」）。
+void TestMainWindowUi::overlayBarKeepsLocalCursorOverBlankScreen()
+{
+    MainWindow w(testLogPath());
+    w.resize(1100, 760);
+    w.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&w));
+    QTest::qWait(50);
+
+    auto *renderer = w.screenRenderer();
+    auto *bar      = w.overlayBar();
+    QVERIFY(renderer && bar);
+
+    // 模拟「远端光标可画」：画面控件换 BlankCursor
+    renderer->setCursor(Qt::BlankCursor);
+    QCOMPARE(renderer->cursor().shape(), Qt::BlankCursor);
+
+    QVERIFY2(bar->cursor().shape() == Qt::ArrowCursor,
+             "悬浮条在画面控件空白光标下也必须保留可见的本地箭头");
+
+    // 条上的文字 / 按钮同理不能跟着继承「空白」
+    const auto buttons = bar->findChildren<QAbstractButton *>();
+    QVERIFY2(!buttons.isEmpty(), "条上应当有按钮");
+    for (QAbstractButton *b : buttons) {
+        QVERIFY2(b->cursor().shape() == Qt::ArrowCursor,
+                 qPrintable(QStringLiteral("悬浮条按钮 %1 的光标不该是空白")
+                                .arg(b->objectName())));
+    }
 }
 
 // 条是**定高 30** 的，按钮一旦比它高就被裁掉下半截 —— 文字只剩上半截，
