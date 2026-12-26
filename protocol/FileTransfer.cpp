@@ -170,6 +170,60 @@ std::optional<std::uint32_t> decodeFileCancel(const QByteArray &payload)
 }
 
 // ---------------------------------------------------------------------------
+// FILE_RESULT（type=27，v11）：接收端终态回执。[transferId u32][status u8][原因 UTF-8]
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// 按 UTF-8 字节上限截断，但不在多字节字符中间切开（否则对端解出乱码）。
+QString truncateUtf8(const QString &text, std::size_t maxBytes)
+{
+    const QByteArray utf8 = text.toUtf8();
+    if (static_cast<std::size_t>(utf8.size()) <= maxBytes)
+        return text;
+    int cut = static_cast<int>(maxBytes);
+    while (cut > 0 && (static_cast<unsigned char>(utf8.at(cut)) & 0xC0) == 0x80)
+        --cut;
+    return QString::fromUtf8(utf8.constData(), cut);
+}
+
+} // namespace
+
+QByteArray encodeFileResult(const FileResult &result)
+{
+    const QByteArray reason =
+        result.ok ? QByteArray()
+                  : truncateUtf8(result.reason, kFileResultMaxReason).toUtf8();
+    if (static_cast<std::size_t>(reason.size()) > kFileResultMaxReason)
+        return {};
+
+    QByteArray out;
+    out.reserve(static_cast<int>(kFileResultFixedSize) + reason.size());
+    le::appendU32(out, result.transferId);
+    out.append(static_cast<char>(result.ok ? 0 : 1));
+    out.append(reason);
+    return out;
+}
+
+std::optional<FileResult> decodeFileResult(const QByteArray &payload)
+{
+    const std::size_t size = static_cast<std::size_t>(payload.size());
+    if (size < kFileResultFixedSize || size > kFileResultFixedSize + kFileResultMaxReason)
+        return std::nullopt;
+
+    const quint8 status = static_cast<quint8>(payload.at(4));
+    if (status != 0 && status != 1)
+        return std::nullopt;
+
+    FileResult result;
+    result.transferId = le::readU32(payload, 0);
+    result.ok         = (status == 0);
+    if (!result.ok)
+        result.reason = QString::fromUtf8(payload.mid(static_cast<int>(kFileResultFixedSize)));
+    return result;
+}
+
+// ---------------------------------------------------------------------------
 // 文件名处理
 // ---------------------------------------------------------------------------
 

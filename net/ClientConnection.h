@@ -282,6 +282,9 @@ signals:
     void cursorPosChanged(bool visible, quint16 nx, quint16 ny);
     void cursorShapeChanged(const lanrdp::CursorShape &shape);
     void cursorReset();                         // 连接拆除：收起这一格的光标叠层
+    // 协议 v11：对方开启了 / 解除了隐私遮挡（SCREEN_CURTAIN）。上层据此在渲染器上
+    // 画 / 撤黑遮罩 + 「对方已开启隐私遮挡」；连接拆除时若仍遮挡会补发一次 false。
+    void curtainChanged(bool on);
 
     // 文件发送进度（封装 FileSender，不把 FileSender 暴露给 app）
     void fileStarted(const QString &fileName, quint64 totalSize);
@@ -366,6 +369,7 @@ private:
     bool inputEnabled_           = false;   // 全局键鼠开关（由上层注入）
     bool autoReconnect_          = true;
     bool hasAudioFormat_         = false;   // 是否已收到过音频配置帧
+    bool peerCurtained_          = false;   // v11：对端当前是否处于隐私遮挡
     AudioFormat audioFormat_;               // 最近一次的音频格式（见 hasAudioFormat）
     bool        hasScreenList_   = false;   // 是否已收到过屏列表（重连即清空）
     ScreenList  screenList_;                // 最近一次的屏列表 + 当前那块

@@ -191,6 +191,8 @@ public:
         // 「启动即监听」只是省一次点击，却会在双开 A/B 互连时多一步去关。
         bool autoStart      = false;
         bool inputEnabled   = false;  // 键鼠控制（仅本次运行）
+        // 彻底隐藏画面顶部的悬浮操作条（仅本次运行；【视图】里的「常显」是另一项）。
+        bool overlayBarHidden = false;
         // 文件发送限速（字节/秒，0 = 不限）。预设下拉里选，跨会话保存。
         quint64 sendRateLimit = 0;
     };
@@ -207,6 +209,7 @@ private:
     QCheckBox *singleInstance_ = nullptr;
     QCheckBox *autoStart_      = nullptr;
     QCheckBox *input_          = nullptr;
+    QCheckBox *overlayBarHidden_ = nullptr;
     QComboBox *rateLimit_      = nullptr;
 };
 

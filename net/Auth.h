@@ -129,6 +129,16 @@ class AuthClient : public QObject
     Q_OBJECT
 
 public:
+    // 握手失败的原因：区分「对方明确回了 DENY」与「握手完成前连接就断了」。
+    // 版本不一致时对端先发的帧带旧版本号，本端 Session 判流损坏并断开（收不到 DENY）；
+    // 若把两者混成一句「口令不正确」，用户会去查口令而不是更新两端版本。
+    enum class FailReason
+    {
+        Denied,        // 收到 HANDSHAKE_DENY：口令错 / 满员 / 载荷不合法
+        Disconnected,  // 握手完成前连接断开：可能是版本不一致，也可能是对端退出 / 网络断
+    };
+    Q_ENUM(FailReason)
+
     AuthClient(Session *session, QString password, QObject *parent = nullptr);
 
     // helloPayload：HANDSHAKE_REQ 载荷（协议 v9）。空 = 控制通道（旧调用不变）；
@@ -137,7 +147,7 @@ public:
 
 signals:
     void succeeded();
-    void failed();
+    void failed(lanrdp::AuthClient::FailReason reason);
 
 private:
     Session *session_ = nullptr;

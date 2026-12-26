@@ -36,6 +36,7 @@ private slots:
     void rejectsConnectMissingPassword();
     void rejectsMissingValues();
     void rejectsBadNumbers();
+    void parsesSendInputInterval();
     void rejectsHostAndConnectTogether();
     void rejectsMultipleActions();
     void rejectsActionWithoutConnect();
@@ -315,6 +316,23 @@ void TestCliArgs::rejectsBadNumbers()
                    QStringLiteral("1") }).ok);
     QVERIFY(!parse({ QStringLiteral("--inject-local"), QStringLiteral("1"),
                      QStringLiteral("70000") }).ok);   // 超 quint16
+    QVERIFY(!act({ QStringLiteral("--send-input"), QStringLiteral("1"), QStringLiteral("1"),
+                   QStringLiteral("--send-input-interval"), QStringLiteral("0") }).ok);
+}
+
+void TestCliArgs::parsesSendInputInterval()
+{
+    const lanrdp::CliParseResult r =
+        parse({ QStringLiteral("--connect"), QStringLiteral("1.2.3.4:9000"),
+                QStringLiteral("secret"), QStringLiteral("--send-input"), QStringLiteral("100"),
+                QStringLiteral("200"), QStringLiteral("--send-input-interval"),
+                QStringLiteral("20"), QStringLiteral("--send-wait"), QStringLiteral("30000") });
+    QVERIFY2(r.ok, qPrintable(r.error));
+    QVERIFY(r.options.sendInput);
+    QCOMPARE(r.options.sendInputIntervalMs, 20);
+    QCOMPARE(r.options.sendWaitMs, 30000);
+    QCOMPARE(r.options.sendNx, quint16(100));
+    QCOMPARE(r.options.sendNy, quint16(200));
 }
 
 void TestCliArgs::rejectsHostAndConnectTogether()

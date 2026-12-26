@@ -22,6 +22,8 @@ const char *kUsage =
     "       --expect-frame [ms]                  等第一帧画面，默认 15000 ms\n"
     "       --measure-seconds <n>                接收 n 秒并打印帧率 / 带宽\n"
     "       --send-input <nx> <ny>               拿到操作权后发一次鼠标移动\n"
+    "       --send-input-interval <ms>           配合 --send-input：每 ms 重复发一次，\n"
+    "                                            持续到 --send-wait 结束（压测输入节奏用）\n"
     "       --send-file <path>                   把本地文件发给对端\n"
     "       --hold-token <ms>                    持有操作权并保持 N ms\n"
     "     可选：--send-wait <ms>（默认 400）、--token-wait <ms>（默认 2000）\n"
@@ -197,6 +199,16 @@ CliParseResult parseCliArgs(const QStringList &args)
                 error = QStringLiteral("--send-input 的 ny 非法：%1").arg(*nyText);
                 break;
             }
+        } else if (a == QLatin1String("--send-input-interval")) {
+            const QString *text  = nextValue();
+            bool           ok    = false;
+            const int      value = text ? text->toInt(&ok) : 0;
+            if (!text || !ok || value <= 0) {
+                error = QStringLiteral("--send-input-interval 的取值非法：%1")
+                            .arg(text ? *text : QStringLiteral("（缺）"));
+                break;
+            }
+            o.sendInputIntervalMs = value;
         } else if (a == QLatin1String("--send-wait")) {
             const QString *text  = nextValue();
             bool           ok    = false;

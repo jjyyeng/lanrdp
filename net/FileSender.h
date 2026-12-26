@@ -15,6 +15,7 @@ class QCryptographicHash;
 namespace lanrdp {
 
 class Session;
+struct FileResult;
 
 // 把一个本地文件分块发往对端。
 //
@@ -36,15 +37,27 @@ public:
     void abort();
 
     // 用户主动取消：先发一帧 FILE_CANCEL 让对端立刻清掉半截文件，再 conclude。
-    // 不是「传输中」时什么也不做。
+    // 不是「传输中」时什么也不做。（v11：等回执期间取消只本地收场，不再发 CANCEL。）
     void cancel();
+
+    // ---- 协议 v11：FILE_RESULT 回执（由文件通道路由层喂进来）----
+    // 发完 FILE_END 后进入 AwaitingResult，收到匹配 transferId 的回执才 conclude：
+    // 成功 → finished(true, "对方已接收并校验通过")；失败 → finished(false, "对方接收失败：原因")。
+    // 失败回执在 Sending 阶段也接受（对端可能在 HEADER 处就拒收），立刻停发并失败；
+    // transferId 不匹配 / 非等待阶段（已取消、已超时）的回执一律忽略。
+    void onResult(const FileResult &result);
+
+    // 等回执的超时（毫秒，默认 10 s）。测试可调小；<= 0 关闭超时（不推荐）。
+    static constexpr int kDefaultResultTimeoutMs = 10 * 1000;
+    void setResultTimeoutMs(int ms) { resultTimeoutMs_ = ms; }
+    int  resultTimeoutMs() const { return resultTimeoutMs_; }
 
     // 发送速率上限（字节/秒，0 = 不限）。按块节流：信用不足时用单发定时器
     // 等到下一块的额度够了再继续，不占事件循环自旋。对在途传输立即生效。
     void    setRateLimitBytesPerSecond(quint64 bytesPerSec);
     quint64 rateLimitBytesPerSecond() const { return rateBytesPerSec_; }
 
-    bool       busy() const { return state_ == State::Sending; }
+    bool       busy() const { return state_ != State::Idle; }
     QString    fileName() const { return name_; }
     quint64    totalBytes() const { return totalSize_; }
     quint64    sentBytes() const { return sent_; }
@@ -60,6 +73,7 @@ private:
     {
         Idle,
         Sending,
+        AwaitingResult,   // v11：FILE_END 已发，等对端 FILE_RESULT 回执
     };
 
     void ensureConnections();
@@ -88,6 +102,9 @@ private:
     double        credit_          = 0.0;
     QElapsedTimer rateClock_;
     QTimer        rateTimer_;
+
+    QTimer resultTimer_;   // v11：等 FILE_RESULT 回执的超时
+    int    resultTimeoutMs_ = kDefaultResultTimeoutMs;
 };
 
 } // namespace lanrdp

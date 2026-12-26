@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QString>
 
+#include <cstdint>
 #include <memory>
 #include <unordered_map>
 
@@ -98,6 +99,14 @@ signals:
     void progress(lanrdp::FileReceiver::Source from, quint64 received, quint64 total);
     void finished(bool ok, const QString &path, const QString &message);
 
+    // 协议 v11（FILE_RESULT）：某来源的一笔传输到达终态，路由层据此回一帧回执给发送端。
+    // · 每个终态（校验通过 / 写盘失败 / 校验不符 / 拒收超限 / 被打断 / 超时）都 emit；
+    // · ok 的 reason 为空，失败带原因；
+    // · 发送端主动取消（FILE_CANCEL）与连接断开（abort）不 emit —— 前者发送端早已收场，
+    //   后者通道已没地方回。
+    void resultReady(lanrdp::FileReceiver::Source from, std::uint32_t transferId, bool ok,
+                     const QString &reason);
+
 private:
     enum class State
     {
@@ -129,7 +138,8 @@ private:
     void armTransferTimeout(Source from);
 
     // 收起某来源的传输：关文件、失败时删掉，然后 emit finished。
-    void conclude(Source from, bool ok, const QString &message);
+    // sendResult=false 时不 emit resultReady（发送端取消 / 连接断开两条路径用）。
+    void conclude(Source from, bool ok, const QString &message, bool sendResult = true);
 
     // 最近被写入的那一路（供无来源查询落到「当前显示的那一路」）。
     Source                                  lastActive_ = nullptr;

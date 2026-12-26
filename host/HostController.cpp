@@ -11,8 +11,10 @@
 #include "net/HostServer.h"
 #include "net/Session.h"
 #include "protocol/FileChannel.h"
+#include "protocol/FileTransfer.h"
 #include "protocol/InputEvent.h"
 #include "protocol/ScreenControl.h"
+#include "protocol/ScreenCurtain.h"
 
 #include <QStringList>
 #include <QTcpSocket>
@@ -514,6 +516,12 @@ void HostController::handleAuthenticated(Session *session)
     // 发给所有会话而不是单个：a) 顺带校正其他人的视图；b) 屏可能刚插拔过。
     broadcastScreenList();
 
+    // 协议 v11：遮挡期间新连入的会话补发遮挡状态（它没收到过进入遮挡时的那帧黑 IDR，
+    // 也没有后面的画面帧；不补发就会停在「等待远程画面…」而不是「对方已开启隐私遮挡」）。
+    if (curtainOn_ && session)
+        session->sendFrame(static_cast<std::uint8_t>(FrameType::ScreenCurtain),
+                           encodeScreenCurtain(true));
+
     notifyUi();
     emit statusText(tr("控制端已连接，正在推送画面"));
 }
@@ -809,6 +817,15 @@ void HostController::handleFileChannelFrame(Session *controlSession, const Frame
         return;
     }
 
+    // v11：FILE_RESULT —— 控制端对我方（被控端 → 持有者）发出文件的回执。
+    // 转给反向发送队列；transferId 不匹配 / 不在等回执时由 FileSender 自己忽略。
+    if (frame.type == static_cast<std::uint8_t>(FrameType::FileResult)) {
+        const auto result = decodeFileResult(frame.payload);
+        if (result && senderToHolder_)
+            senderToHolder_->onResult(*result);
+        return;
+    }
+
     // FILE_HEADER / FILE_CHUNK / FILE_END / FILE_CANCEL → 接收器（Source = 控制会话）。
     ensureFileReceiver();
     if (fileReceiver_)
@@ -1040,7 +1057,10 @@ void HostController::setPrivacyCurtain(bool on)
             takeInput();   // 复用现成三段式：补松开 / 通知对端 / 落日志
 
         if (streamer_)
-            streamer_->setPaused(true);
+            streamer_->setCurtain(true);   // v11：合成一帧纯黑 IDR 后停流
+
+        // 先把遮挡状态广播出去（状态帧先于那帧黑 IDR 到达：黑帧还在生产者线程编）。
+        broadcastScreenCurtain(true);
 
         // 音频是**另一条独立线**（AudioCapturer → AudioStreamer），setPaused 管不到它。
         // 只停画面不停声音等于「捂住眼睛没捂住嘴」：对方听得出机主在放什么。
@@ -1049,13 +1069,14 @@ void HostController::setPrivacyCurtain(bool on)
             emit logLine(QStringLiteral("音频采集已暂停（遮挡期间不送声音）"));
         }
 
-        emit logLine(QStringLiteral("已遮挡：本机屏幕变黑，控制端画面定格，操作权已收回"));
-        emit statusText(tr("已遮挡：对方看不到画面、听不到声音，也无法操作本机"));
+        emit logLine(QStringLiteral("已遮挡：本机屏幕变黑，对方画面已黑屏，操作权已收回"));
+        emit statusText(tr("已遮挡：对方画面已黑屏、听不到声音，也无法操作本机"));
         if (!isListening())
             emit logLine(QStringLiteral("当前没有在监听：遮挡只盖住本机屏幕"));
     } else {
         if (streamer_)
-            streamer_->setPaused(false);   // 内部 dropEncoder() ⇒ 下一帧是 IDR
+            streamer_->setCurtain(false);   // 内部 dropEncoder() ⇒ 下一帧是 IDR
+        broadcastScreenCurtain(false);
 
         if (curtainLockedInput_) {
             unlockInput();
@@ -1228,6 +1249,25 @@ void HostController::ensureFileReceiver()
             [this](bool ok, const QString &path, const QString &message) {
                 emit fileReceived(ok, path, message);
             });
+
+    // v11：接收端每个终态经**所属控制会话的文件通道**回一帧 FILE_RESULT。
+    // Source 在生产里就是控制会话指针（见 handleFileChannelFrame 的 onFrame 调用）。
+    connect(fileReceiver_, &FileReceiver::resultReady, this,
+            [this](FileReceiver::Source from, std::uint32_t transferId, bool ok,
+                   const QString &reason) {
+                if (!from)
+                    return;
+                Session *control = const_cast<Session *>(static_cast<const Session *>(from));
+                const auto it = fileSessions_.find(control);
+                if (it == fileSessions_.end() || !it->second)
+                    return;
+                FileResult result;
+                result.transferId = transferId;
+                result.ok         = ok;
+                result.reason     = reason;
+                it->second->sendFrame(static_cast<std::uint8_t>(FrameType::FileResult),
+                                      encodeFileResult(result));
+            });
 }
 
 QRect HostController::targetMonitorRect() const
@@ -1342,6 +1382,21 @@ void HostController::broadcastScreenList()
     for (Session *session : host_->sessions()) {
         if (session)
             session->sendFrame(static_cast<std::uint8_t>(FrameType::ScreenList), payload);
+    }
+}
+
+void HostController::broadcastScreenCurtain(bool on)
+{
+    if (!host_)
+        return;
+
+    const QByteArray payload = encodeScreenCurtain(on);
+    if (payload.isEmpty())
+        return;
+
+    for (Session *session : host_->sessions()) {
+        if (session)
+            session->sendFrame(static_cast<std::uint8_t>(FrameType::ScreenCurtain), payload);
     }
 }
 

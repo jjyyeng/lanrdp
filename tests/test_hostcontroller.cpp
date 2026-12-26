@@ -34,6 +34,7 @@
 #include "protocol/Frame.h"
 #include "protocol/InputEvent.h"
 #include "protocol/ScreenControl.h"
+#include "protocol/ScreenCurtain.h"
 
 // 被控端宿主边界（host/HostController）的契约：监听 / 会话池快照 /
 // 输入令牌 / 统计查询。全部走**真实 loopback**，不打桩。
@@ -232,6 +233,8 @@ private slots:
     void privacyCurtainKeepsOwnersOwnLock();
     void privacyCurtainAlsoSilencesAudio();
     void privacyCurtainKeepsNewClientFromStartingAudio();
+    // v11：遮挡状态经 SCREEN_CURTAIN 广播给所有已鉴权会话，遮挡期间新连入补发
+    void privacyCurtainBroadcastsStateFrame();
 
     // 线程亲和性的「单一决定点」：内部定时器只能在 start() 里建。
     void timersExistOnlyAfterStart();
@@ -268,6 +271,8 @@ private slots:
     void outboundFilesNeedReadyFileChannel();
     void fileChannelDisconnectCleansTransferButKeepsControl();
     void controlDisconnectClosesItsFileChannelOnly();
+    // v11：FILE_RESULT 回执双向路由（宿主发送端等对端确认 / 对端拒收带原因）
+    void fileResultRoundTripsBetweenHostAndPeer();
 };
 
 void TestHostController::startsAndStopsListening()
@@ -1338,6 +1343,75 @@ void TestHostController::privacyCurtainKeepsNewClientFromStartingAudio()
              "遮挡期间新连进来的控制端把声音采集又拉起来了：黑着屏反而开始送声音");
 }
 
+// v11：遮挡状态不再靠「帧停住」让控制端猜，而是用 SCREEN_CURTAIN 状态帧广播。
+// 契约：进入 / 解除都通知所有已鉴权会话；遮挡期间新连入的在鉴权后补发当前状态；
+// 幂等重复调用不重播。
+void TestHostController::privacyCurtainBroadcastsStateFrame()
+{
+    lanrdp::HostController hc;
+    QVERIFY(hc.start(0, QStringLiteral("s3cret")));
+
+    auto *socketA = new QTcpSocket();
+    socketA->connectToHost(QHostAddress::LocalHost, hc.port());
+    QVERIFY(socketA->waitForConnected(3000));
+
+    lanrdp::Session clientA(socketA);
+    QVector<bool> statesA;
+    QObject::connect(&clientA, &lanrdp::Session::frameReceived, &clientA,
+                     [&statesA](const lanrdp::Frame &frame) {
+                         if (frame.type
+                             != static_cast<quint8>(lanrdp::FrameType::ScreenCurtain))
+                             return;
+                         if (const auto on = lanrdp::decodeScreenCurtain(frame.payload))
+                             statesA.append(*on);
+                     });
+    lanrdp::AuthClient authA(&clientA, QStringLiteral("s3cret"));
+    authA.start();
+    QTRY_COMPARE(hc.clientCount(), 1);
+
+    QSignalSpy statusSpy(&hc, &lanrdp::HostController::statusText);
+    hc.setPrivacyCurtain(true);
+    QTRY_VERIFY_WITH_TIMEOUT(!statesA.isEmpty(), 3000);
+    QCOMPARE(statesA.last(), true);
+    QVERIFY2(statusSpy.size() >= 1, "进入遮挡应发一条状态栏文案");
+    QVERIFY2(statusSpy.last().at(0).toString().contains(QStringLiteral("黑屏")),
+             qPrintable(statusSpy.last().at(0).toString()));
+
+    // 幂等：已经遮挡时再调一次不该重播状态帧
+    const int countAfterOn = statesA.size();
+    hc.setPrivacyCurtain(true);
+    QTest::qWait(80);
+    QCOMPARE(statesA.size(), countAfterOn);
+
+    // 遮挡期间新连入：鉴权后补发当前状态（true），否则它只会停在「等待远程画面」
+    auto *socketB = new QTcpSocket();
+    socketB->connectToHost(QHostAddress::LocalHost, hc.port());
+    QVERIFY(socketB->waitForConnected(3000));
+
+    lanrdp::Session clientB(socketB);
+    QVector<bool> statesB;
+    QObject::connect(&clientB, &lanrdp::Session::frameReceived, &clientB,
+                     [&statesB](const lanrdp::Frame &frame) {
+                         if (frame.type
+                             != static_cast<quint8>(lanrdp::FrameType::ScreenCurtain))
+                             return;
+                         if (const auto on = lanrdp::decodeScreenCurtain(frame.payload))
+                             statesB.append(*on);
+                     });
+    lanrdp::AuthClient authB(&clientB, QStringLiteral("s3cret"));
+    authB.start();
+    QTRY_COMPARE(hc.clientCount(), 2);
+    QTRY_VERIFY_WITH_TIMEOUT(!statesB.isEmpty(), 3000);
+    QCOMPARE(statesB.last(), true);
+
+    // 解除遮挡：两个会话都要收到 false
+    hc.setPrivacyCurtain(false);
+    QTRY_VERIFY_WITH_TIMEOUT(statesA.size() > countAfterOn, 3000);
+    QCOMPARE(statesA.last(), false);
+    QTRY_VERIFY_WITH_TIMEOUT(statesB.size() >= 2, 3000);
+    QCOMPARE(statesB.last(), false);
+}
+
 // M-4：注入必须有限速（令牌桶），但「抬起」永远放行 —— 拦住抬起会把对端正按着的键卡死。
 void TestHostController::inputInjectionIsRateLimited()
 {
@@ -1937,6 +2011,85 @@ void TestHostController::controlDisconnectClosesItsFileChannelOnly()
     QFile back(landed.first());
     QVERIFY(back.open(QIODevice::ReadOnly));
     QCOMPARE(back.readAll(), QByteArrayLiteral("for-b"));
+}
+
+// v11：宿主的出站文件发送不再「排进缓冲就算完成」——
+// 必须等对端 FileReceiver 校验落盘后回的 FILE_RESULT；
+// 对端拒收（此处用单文件上限触发 HEADER 拒收）时，宿主侧要拿到带原因的失败。
+void TestHostController::fileResultRoundTripsBetweenHostAndPeer()
+{
+    QTemporaryDir recvDir;
+    QTemporaryDir sendDir;
+    QVERIFY(recvDir.isValid() && sendDir.isValid());
+
+    auto writeFile = [&sendDir](const QString &name, const QByteArray &body) {
+        const QString path = QDir(sendDir.path()).absoluteFilePath(name);
+        QFile         f(path);
+        if (!f.open(QIODevice::WriteOnly))
+            return QString();
+        f.write(body);
+        return path;
+    };
+    const QString src     = writeFile(QStringLiteral("ok.bin"), QByteArray(4096, 'k'));
+    const QString srcBig  = writeFile(QStringLiteral("big.bin"), QByteArray(2048, 'b'));
+    QVERIFY(!src.isEmpty() && !srcBig.isEmpty());
+
+    lanrdp::HostController hc;
+    hc.setReceiveDir(recvDir.path());
+    QVERIFY(hc.start(0, QStringLiteral("s3cret")));
+
+    auto ctrl = openControlPeer(hc.port(), QStringLiteral("s3cret"));
+    QVERIFY(ctrl->session);
+    const QByteArray ticket = waitTicket(*ctrl);
+    QCOMPARE(ticket.size(), 32);
+    QTRY_COMPARE(hc.clientCount(), 1);
+
+    auto file = openFilePeer(hc.port(), ticket, QStringLiteral("s3cret"));
+    QVERIFY(file->session);
+    QTRY_VERIFY_WITH_TIMEOUT(file->ok, 3000);
+
+    lanrdp::Frame req;
+    req.type = static_cast<std::uint8_t>(lanrdp::FrameType::TokenReq);
+    ctrl->session->sendFrame(req);
+    QTRY_VERIFY(hc.hasInputHolder());
+
+    // 对端：真实接收器 + 像生产那样把 resultReady 回成 FILE_RESULT
+    lanrdp::FileReceiver receiver(recvDir.path());
+    int sourceTag = 1;
+    QObject::connect(file->session, &lanrdp::Session::frameReceived, &receiver,
+                     [&receiver, &sourceTag](const lanrdp::Frame &f) {
+                         receiver.onFrame(&sourceTag, f);
+                     });
+    QObject::connect(&receiver, &lanrdp::FileReceiver::resultReady, file->session,
+                     [fileSession = file->session](lanrdp::FileReceiver::Source from,
+                                                   std::uint32_t transferId, bool ok,
+                                                   const QString &reason) {
+                         Q_UNUSED(from);
+                         lanrdp::FileResult result;
+                         result.transferId = transferId;
+                         result.ok         = ok;
+                         result.reason     = reason;
+                         fileSession->sendFrame(
+                             static_cast<std::uint8_t>(lanrdp::FrameType::FileResult),
+                             lanrdp::encodeFileResult(result));
+                     });
+
+    QSignalSpy finishedSpy(&hc, &lanrdp::HostController::fileSendFinished);
+    QVERIFY(hc.sendFilesToHolder({src}));
+    QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 1, 15000);
+    QVERIFY2(finishedSpy.at(0).at(0).toBool(),
+             qPrintable(finishedSpy.at(0).at(2).toString()));
+    QCOMPARE(finishedSpy.at(0).at(2).toString(),
+             QStringLiteral("对方已接收并校验通过"));
+
+    // 对端拒收：第二个文件超过单文件上限 → 失败回执带原因
+    receiver.setMaxFileSize(1);
+    QVERIFY(hc.sendFilesToHolder({srcBig}));
+    QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 2, 15000);
+    QVERIFY2(!finishedSpy.at(1).at(0).toBool(), "对端拒收后宿主不能报发送成功");
+    const QString message = finishedSpy.at(1).at(2).toString();
+    QVERIFY2(message.contains(QStringLiteral("对方接收失败：")), qPrintable(message));
+    QVERIFY2(message.contains(QStringLiteral("超过接收上限")), qPrintable(message));
 }
 
 QTEST_GUILESS_MAIN(TestHostController)

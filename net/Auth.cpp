@@ -195,7 +195,7 @@ void AuthClient::start(const QByteArray &helloPayload)
             emit succeeded();
         } else if (f.type == static_cast<std::uint8_t>(FrameType::HandshakeDeny)) {
             done_ = true;
-            emit failed();
+            emit failed(FailReason::Denied);
         }
     });
 
@@ -203,7 +203,7 @@ void AuthClient::start(const QByteArray &helloPayload)
         if (done_)
             return;
         done_ = true;
-        emit failed();
+        emit failed(FailReason::Disconnected);
     });
 
     // 声明 + 发起。控制通道载荷为空（旧行为）；文件通道载荷 = [0x01][32 B ticket]。

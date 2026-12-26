@@ -414,11 +414,9 @@ MainWindow::MainWindow(const QString &logFilePath, const QString &sessionFilePat
                 hostSendingFiles_ = false;
                 updateSendCancelButton();
                 if (ok) {
-                    // 发送端只能确认「按下发完了 + 本地 sha256 已算出」；对端是否写入、
-                    // 校验是否通过**不回传**（11:06 真机曾出现对端 4 次「拒绝访问」而这里照报
-                    // 校验通过）。文案别写成「校验通过」——彻底修见 HANDOFF §7.0 的回执帧项。
-                    log(QStringLiteral("文件已发出：%1（对端是否写入 / 校验通过不回传）").arg(path));
-                    setStatusText(tr("文件已发出：%1").arg(QFileInfo(path).fileName()));
+                    // v11：FILE_RESULT 回执已到 —— 这里才敢说「对方已接收并校验通过」。
+                    log(QStringLiteral("文件已发送：%1（对方已接收并校验通过）").arg(path));
+                    setStatusText(tr("文件已发送：%1").arg(QFileInfo(path).fileName()));
                     // 发完才算「这批处理过了」，否则同一批会一直挂在待发状态
                     //（被控端没有那颗按钮，留着也没处点）。
                     if (clipboardSync_)
@@ -776,34 +774,42 @@ lanrdp::RemoteView *MainWindow::addView()
     wireView(v);            // 条上控件 -> 本窗口（每格只接一次）
     wireRendererInput(v);   // 画面键鼠 / 拖拽 -> 这一格的当前连接（每格只接一次）
 
-    // 新格继承「悬浮条是否收起」这个全局偏好（否则收起之后再开新连接，
-    // 条会突然又冒出来，像是设置没生效）。
-    v->bar()->setVisible(!barsHidden_);
-
     // 加新格之前**先退出占满** —— 占满态下只有那一格显示，新格一出生
     // 就是隐藏的；用户刚点了【新连接…】却看不到新格子，只会怀疑自己没连上。
     // （ViewGrid 只会归一化「越界的」占满索引，格子变多时它仍然合法，所以得显式退。）
     if (grid_->isMaximized())
         grid_->setMaximizedIndex(-1);
 
-    // 重排。ViewGrid 自己会「先 removeWidget 全部再加」并归一化越界的选中 / 占满索引。
+    // 重排 + 新加的格默认成为焦点：用户刚点了【新连接…】，接下来要操作的就是它。
+    relayoutGrid(views_.size() - 1);
+
+    if (views_.size() > 1)
+        log(QStringLiteral("视窗增至 %1 格").arg(views_.size()));
+    return v;
+}
+
+// 格数 / 格顺序变了之后的统一收口（addView / closeView 共用）。
+// ViewGrid::setViews 自己会「先 removeWidget 全部再加」并归一化越界索引。
+void MainWindow::relayoutGrid(int selectAfter)
+{
     QVector<QWidget *> ws;
     ws.reserve(views_.size());
     for (lanrdp::RemoteView *x : std::as_const(views_))
         ws.append(x);
     grid_->setViews(ws);
 
-    // 新加的格默认成为焦点：用户刚点了【新连接…】，接下来要操作的就是它。
-    grid_->setSelectedIndex(views_.size() - 1);
+    if (selectAfter >= 0)
+        grid_->setSelectedIndex(qBound(0, selectAfter, qMax(0, views_.size() - 1)));
     onGridSelectionChanged(grid_->selectedIndex());
 
-    if (views_.size() > 1)
-        log(QStringLiteral("视窗增至 %1 格").arg(views_.size()));
+    refreshAfterGridLayout();
+}
 
-    // 格数变了 ⇒ 每格的尺寸与【占满】入口的可用性都变了。
+// 占满 / 还原只改格子尺寸、不改格数：同一组派生状态刷新。
+void MainWindow::refreshAfterGridLayout()
+{
     syncMaximizeState();
     scheduleDisplayBudget();
-    return v;
 }
 
 // 把一格条上的控件接到本窗口。每格接一次；回调里**必须**捕获 `v`。
@@ -1012,8 +1018,7 @@ void MainWindow::toggleMaximize(lanrdp::RemoteView *view)
     if (!wasMaximizedHere)
         view->renderer()->setFocus(Qt::OtherFocusReason);
 
-    syncMaximizeState();
-    scheduleDisplayBudget();
+    refreshAfterGridLayout();
     log(wasMaximizedHere ? QStringLiteral("已还原多格布局")
                          : QStringLiteral("第 %1 格已占满").arg(index + 1));
 }
@@ -1026,8 +1031,7 @@ void MainWindow::restoreMaximize(lanrdp::RemoteView *view)
         return;
 
     grid_->setMaximizedIndex(-1);
-    syncMaximizeState();
-    scheduleDisplayBudget();
+    refreshAfterGridLayout();
     log(QStringLiteral("已还原多格布局（Esc）"));
 }
 
@@ -1293,31 +1297,53 @@ void MainWindow::refreshViewUi()
     // 「谁是占满格 / 能不能占满」和格子状态同一批刷 —— 触发条件有重叠
     //（格数一变，入口的可用性与占满索引的合法性都可能跟着变）。
     syncMaximizeState();
+
+    // 连接 / 格数 / 选中一变，自动隐藏的资格（单格 + 连接活着）也跟着变。
+    syncOverlayBarPolicies();
 }
 
-// 「视图」菜单 —— 悬浮条的显隐入口。
+void MainWindow::syncOverlayBarPolicies()
+{
+    const bool single = (views_.size() <= 1);
+    for (lanrdp::RemoteView *v : std::as_const(views_)) {
+        if (!v || !v->bar())
+            continue;
+        // 断线格保留最后一帧，画面控件仍有 frame ⇒ 条自己看不出「该常显」；
+        // 这里用连接状态来判（空态 / 断线格都必须露出重连 / 关闭出口）。
+        const bool live = (connectionOf(v) != nullptr) && !viewIsDisconnected(v);
+        v->bar()->setDisplayPolicy(barsHidden_, barsAlwaysVisible_, single && live);
+    }
+
+    if (toggleBarAction_) {
+        toggleBarAction_->setEnabled(!barsHidden_);
+        toggleBarAction_->setStatusTip(barsHidden_
+            ? tr("悬浮操作条已在【设置…】里隐藏；取消勾选「隐藏悬浮操作条」即可恢复")
+            : tr("勾选后悬浮操作条始终显示；取消勾选后鼠标移到画面顶部才显示（Ctrl+L）"));
+    }
+}
+
+// 「视图」菜单 —— 悬浮条的显示方式入口。
 //
 // 条会遮住画面顶部约 30 逻辑像素（本机 4K@150% 下是 45 物理像素），远端窗口的
-// 标题栏 / 最大化按钮可能因此点不到；给一个 Ctrl+L 的收起入口，比让用户去拖窗口强。
+// 标题栏 / 最大化按钮可能因此点不到。现在的规则：
+// · 勾选 = 常显；
+// · 不勾（默认）= 自动隐藏：仅单格且连接活着、有画面时收起，鼠标无按键移到画面顶部
+//   约 40 px 区域约 250 ms 后出现（空态 / 断线 / 多格 / 菜单与对话框打开时强制显示）；
+// · 彻底隐藏收进【设置… → 隐藏悬浮操作条】，不在这里占第二个入口。
 void MainWindow::buildViewMenu()
 {
     viewMenu_ = menuBar()->addMenu(tr("视图"));
 
-    toggleBarAction_ = viewMenu_->addAction(tr("悬浮操作条"));
+    toggleBarAction_ = viewMenu_->addAction(tr("悬浮操作条常显"));
     toggleBarAction_->setObjectName(QStringLiteral("actionToggleOverlayBar"));
     toggleBarAction_->setCheckable(true);
-    toggleBarAction_->setChecked(!barsHidden_);
+    toggleBarAction_->setChecked(barsAlwaysVisible_);
     toggleBarAction_->setShortcut(QKeySequence(QStringLiteral("Ctrl+L")));
-    toggleBarAction_->setStatusTip(tr("显示 / 隐藏画面顶部的悬浮操作条（Ctrl+L）"));
-    // 逐格隐藏 —— 一控多时「收起条」是全局偏好，不该只收起选中那一格。
-    // 用 m_barsHidden 记一份是必须的：新加的格要继承这个偏好（见 addView -> refreshViewUi）。
     connect(toggleBarAction_, &QAction::toggled, this, [this](bool on) {
-        barsHidden_ = !on;
-        for (lanrdp::RemoteView *v : std::as_const(views_)) {
-            if (v && v->bar())
-                v->bar()->setVisible(on);
-        }
+        barsAlwaysVisible_ = on;
+        syncOverlayBarPolicies();
     });
+    syncOverlayBarPolicies();   // 初始化启用态与悬停说明（设置里已隐藏时置灰）
 
     settingsMenu_ = menuBar()->addMenu(tr("设置"));
     openSettingsAction_ = settingsMenu_->addAction(tr("设置…"));
@@ -1517,8 +1543,11 @@ void MainWindow::retranslateUi()
         settingsMenu_->setTitle(tr("设置"));
 
     if (toggleBarAction_) {
-        toggleBarAction_->setText(tr("悬浮操作条"));
-        toggleBarAction_->setStatusTip(tr("显示 / 隐藏画面顶部的悬浮操作条（Ctrl+L）"));
+        toggleBarAction_->setText(tr("悬浮操作条常显"));
+        toggleBarAction_->setEnabled(!barsHidden_);
+        toggleBarAction_->setStatusTip(barsHidden_
+            ? tr("悬浮操作条已在【设置…】里隐藏；取消勾选「隐藏悬浮操作条」即可恢复")
+            : tr("勾选后悬浮操作条始终显示；取消勾选后鼠标移到画面顶部才显示（Ctrl+L）"));
     }
     if (openSettingsAction_) {
         openSettingsAction_->setText(tr("设置…"));
@@ -2123,6 +2152,14 @@ void MainWindow::wireConnection(lanrdp::RemoteView *view)
                     view->renderer()->resetRemoteCursor();
             });
 
+    // 隐私遮挡（v11）：对方遮挡期间这一格盖黑 + 提示，解除即恢复；
+    // 拆除连接时 ClientConnection 会补发一次 false（见 teardown）。
+    connect(c, &lanrdp::ClientConnection::curtainChanged,
+            this, [this, view](bool on) {
+                if (view)
+                    view->renderer()->setCurtained(on);
+            });
+
     connect(c, &lanrdp::ClientConnection::clipboardReceived,
             this, [this](const lanrdp::Frame &frame) {
                 if (clipboardSync_)
@@ -2211,11 +2248,10 @@ void MainWindow::wireConnection(lanrdp::RemoteView *view)
                 endProgress(sendProgress_);
                 updateSendCancelButton();
                 if (ok) {
-                    // 与另一条发送路径同一口径：只确认「已发出」，不声称对端已校验通过
-                    //（对端落盘 / 校验结果不回传，彻底修见 HANDOFF §7.0 回执帧项）。
-                    log(QStringLiteral("文件已发出：%1（对端是否写入 / 校验通过不回传）")
+                    // 与另一条发送路径同一口径：v11 FILE_RESULT 回执已到。
+                    log(QStringLiteral("文件已发送：%1（对方已接收并校验通过）")
                             .arg(QFileInfo(path).fileName()));
-                    setStatusText(tr("文件已发出：%1").arg(QFileInfo(path).fileName()));
+                    setStatusText(tr("文件已发送：%1").arg(QFileInfo(path).fileName()));
                 } else if (message == QStringLiteral("已取消发送")) {
                     log(QStringLiteral("已取消发送文件"));
                     setStatusText(tr("已取消发送文件"));
@@ -2425,6 +2461,7 @@ void MainWindow::openSettingsDialog()
     cfg.singleInstance = singleInstance_;
     cfg.autoStart      = autoStartOn_;
     cfg.inputEnabled   = inputEnabled_;
+    cfg.overlayBarHidden = barsHidden_;
     cfg.sendRateLimit  = sendRateLimit_;
 
     lanrdp::SettingsDialog dlg(cfg, this);
@@ -2467,6 +2504,12 @@ void MainWindow::applySettings(const lanrdp::SettingsDialog::Config &picked)
     // 这一项**自己落盘**：写注册表失败时要回滚开关，落盘必须发生在「确实生效」之后。
     if (picked.autoStart != autoStartOn_)
         applyAutoStart(picked.autoStart);
+
+    // 悬浮条「彻底隐藏」与「常显 / 自动隐藏」都不落盘（仅本次运行），与键鼠控制同理。
+    if (picked.overlayBarHidden != barsHidden_) {
+        barsHidden_ = picked.overlayBarHidden;
+        syncOverlayBarPolicies();
+    }
 
     if (picked.sendRateLimit != sendRateLimit_) {
         sendRateLimit_ = picked.sendRateLimit;
@@ -2586,17 +2629,9 @@ void MainWindow::closeView(lanrdp::RemoteView *view)
     view->hide();
     view->deleteLater();
 
-    QVector<QWidget *> ws;
-    ws.reserve(views_.size());
-    for (lanrdp::RemoteView *v : std::as_const(views_))
-        ws.append(v);
-    grid_->setViews(ws);
-    if (closedWasSelected)
-        grid_->setSelectedIndex(qBound(0, index - 1, views_.size() - 1));
-    onGridSelectionChanged(grid_->selectedIndex());
-
-    syncMaximizeState();
-    scheduleDisplayBudget();   // 格数变了，剩下每格的尺寸也跟着变
+    // 关掉的不是选中格 ⇒ 不指定，沿用 setViews 按视窗身份迁好的选中；
+    // 关掉的正是选中格 ⇒ 往旁边挪一格（末尾则取新的末格）。
+    relayoutGrid(closedWasSelected ? index - 1 : -1);
     updateConnectionUi();
     log(QStringLiteral("已关闭一格视窗，剩余 %1 格").arg(views_.size()));
 }

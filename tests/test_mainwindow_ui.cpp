@@ -5,6 +5,7 @@
 #include <QAction>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCursor>
 #include <QDir>
 #include <QDialogButtonBox>
 #include <QFile>
@@ -16,6 +17,7 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QMenuBar>
+#include <QMouseEvent>
 #include <QPalette>
 #include <QProgressBar>
 #include <QPlainTextEdit>
@@ -105,6 +107,7 @@ private slots:
     // 悬浮操作条
     void overlayBarGeometryIsPure();
     void overlayBarSitsOnTopOfScreen();
+    void overlayBarFollowsPictureRect();
     void overlayBarButtonsFitInBar();
     void overlayBarKeepsLocalCursorOverBlankScreen();
     void emptyStateGivesBothEntrances();
@@ -118,6 +121,10 @@ private slots:
     void overlayBarHasNoMenu();
     void overlayBarDoesNotForwardInputToRemote();
     void viewMenuTogglesOverlayBar();
+    // 方案 C：单格有画面时自动收起，鼠标无按键进入顶部热区才唤出（按住时不抢点击）
+    void overlayBarAutoHidesAndRevealsInHotZone();
+    // 方案 C：断线 / 多格强制常显；设置里「隐藏悬浮操作条」彻底隐藏并置灰菜单项
+    void overlayBarAutoHideSuspendedForMultiViewAndDisconnect();
     void statusBarIsIndependentOfOverlayBar();
     // 连接 / 窗口 / 控制这几项开关只在【设置…】里，菜单里不该再有一份
     void menuNoLongerDuplicatesTheDialogSwitches();
@@ -367,14 +374,35 @@ void TestMainWindowUi::init()
     lanrdp::theme::setMode(lanrdp::theme::Mode::Dark);
 }
 
-// 纯函数：贴顶、满宽、高度固定。抽出来就是为了不起真窗口也能钉住这条约束。
+// 纯函数：无画面时贴顶满宽；有画面时横向跟随画面矩形、纵向贴顶（上黑边够高
+// 就落在黑边里）；画面比内容还窄时按最小内容宽外扩并居中于画面。
 void TestMainWindowUi::overlayBarGeometryIsPure()
 {
     const int h = lanrdp::ScreenOverlayBar::barHeight();
     QVERIFY2(h > 0, "条高必须为正");
 
+    // 无画面（默认 pictureRect 为空）：贴顶满宽，与旧行为一致
     QCOMPARE(lanrdp::ScreenOverlayBar::geometryFor(QSize(800, 600)), QRect(0, 0, 800, h));
     QCOMPARE(lanrdp::ScreenOverlayBar::geometryFor(QSize(1920, 1080)), QRect(0, 0, 1920, h));
+
+    // 宽格里的 16:9 画面（左右留黑边）：条横向对齐画面矩形，不再横跨黑边
+    QCOMPARE(lanrdp::ScreenOverlayBar::geometryFor(QSize(1600, 600), QRect(266, 0, 1067, 600)),
+             QRect(266, 0, 1067, h));
+
+    // 上黑边 ≥ 条高（如 1100×760 格里的 16:9 画面）：整条落在上黑边里、贴控件顶
+    QCOMPARE(lanrdp::ScreenOverlayBar::geometryFor(QSize(1100, 760), QRect(0, 70, 1100, 619)),
+             QRect(0, 0, 1100, h));
+
+    // 上黑边不足条高（10 px）：贴画面顶 —— 仍压住画面顶部，与旧行为一致
+    QCOMPARE(lanrdp::ScreenOverlayBar::geometryFor(QSize(800, 600), QRect(100, 10, 600, 400)),
+             QRect(100, 10, 600, h));
+
+    // 画面比内容最小宽还窄：按内容宽外扩并居中于画面
+    QCOMPARE(lanrdp::ScreenOverlayBar::geometryFor(QSize(800, 600), QRect(250, 0, 300, 300), 420),
+             QRect(190, 0, 420, h));
+    // 外扩超过父宽时钳到父宽，不越出控件
+    QCOMPARE(lanrdp::ScreenOverlayBar::geometryFor(QSize(800, 600), QRect(300, 0, 200, 200), 900),
+             QRect(0, 0, 800, h));
 
     // 尺寸还没落定（宽 0）时不能算出负宽 —— 那会让 setGeometry 抛警告
     QCOMPARE(lanrdp::ScreenOverlayBar::geometryFor(QSize(0, 0)).width(), 0);
@@ -423,6 +451,53 @@ void TestMainWindowUi::overlayBarSitsOnTopOfScreen()
     // 不能被设成「鼠标穿透」—— 那等于把条上的点击又让回给画面控件了
     QVERIFY2(!bar->testAttribute(Qt::WA_TransparentForMouseEvents),
              "悬浮条不能鼠标穿透，否则条上的点击会落到画面控件上");
+}
+
+// 条在真实窗口里跟着画面矩形走：宽格里的方画面（左右黑边）⇒ 条横向缩到画面宽；
+// 超宽画面（上下黑边，上黑边够高）⇒ 条落在上黑边里；清屏 ⇒ 退回贴顶满宽。
+void TestMainWindowUi::overlayBarFollowsPictureRect()
+{
+    MainWindow w(testLogPath());
+    w.resize(1100, 760);
+    w.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&w));
+    QTest::qWait(50);
+
+    auto *renderer = w.screenRenderer();
+    auto *bar      = w.overlayBar();
+    QVERIFY2(renderer && bar, "应当存在画面控件与悬浮操作条");
+
+    // 无画面：贴顶满宽（空格 / 未连接时的唯一操作面）
+    QCOMPARE(bar->geometry(), QRect(0, 0, renderer->width(), bar->height()));
+
+    // 方画面（1:1）落进宽格 ⇒ 左右黑边；条横向对齐画面矩形
+    QImage square(600, 600, QImage::Format_ARGB32);
+    square.fill(Qt::black);
+    renderer->setFrame(square);
+    QCoreApplication::processEvents();
+    const QRect sq = renderer->pictureRect();
+    QVERIFY2(sq.isValid() && sq.width() > 0 && sq.width() < renderer->width(),
+             "方画面在宽格里应当左右留黑边");
+    QCOMPARE(bar->x(), sq.left());
+    QCOMPARE(bar->width(), sq.width());
+    QCOMPARE(bar->geometry().top(), 0);
+    QCOMPARE(bar->height(), lanrdp::ScreenOverlayBar::barHeight());
+
+    // 超宽画面（4:1）⇒ 上下黑边，上黑边 ≥ 条高；条整条落在上黑边里
+    QImage ultraWide(1600, 400, QImage::Format_ARGB32);
+    ultraWide.fill(Qt::black);
+    renderer->setFrame(ultraWide);
+    QCoreApplication::processEvents();
+    const QRect uw = renderer->pictureRect();
+    QVERIFY2(uw.top() >= lanrdp::ScreenOverlayBar::barHeight(),
+             "4:1 画面在宽格里应当留下高于条高的上黑边");
+    QCOMPARE(bar->geometry(), QRect(uw.left(), 0, uw.width(), bar->height()));
+    QCOMPARE(bar->width(), renderer->width());
+
+    // 清屏（断线清图 / 回空态）⇒ 退回贴顶满宽
+    renderer->clear();
+    QCoreApplication::processEvents();
+    QCOMPARE(bar->geometry(), QRect(0, 0, renderer->width(), bar->height()));
 }
 
 // 控制对方时远端光标是**画在画面里**的，画面控件会把自己的光标设成 BlankCursor 把系统箭头藏掉。
@@ -968,6 +1043,7 @@ void TestMainWindowUi::remembersTheChosenTheme()
 void TestMainWindowUi::viewMenuTogglesOverlayBar()
 {
     MainWindow w(testLogPath());
+    w.resize(1100, 760);
     w.show();
     QVERIFY(QTest::qWaitForWindowExposed(&w));
 
@@ -975,17 +1051,142 @@ void TestMainWindowUi::viewMenuTogglesOverlayBar()
     QVERIFY(bar);
 
     auto *toggle = w.findChild<QAction *>(QStringLiteral("actionToggleOverlayBar"));
-    QVERIFY2(toggle, "【视图】菜单里应当有悬浮条的开关项");
+    QVERIFY2(toggle, "【视图】菜单里应当有悬浮条的显示方式项");
     QVERIFY2(toggle->isCheckable(), "开关项应当可勾选");
-    QVERIFY2(toggle->isChecked(), "默认应当显示悬浮条");
-    QVERIFY2(bar->isVisible(), "默认悬浮条应当可见");
+    QVERIFY2(!toggle->isChecked(), "默认不勾选（自动隐藏）；勾选 = 常显");
+    QVERIFY2(bar->isVisible(), "未连接时没有画面，条必须常显（空态入口）");
+
+    // 单格连上并收到画面 ⇒ 默认自动隐藏
+    lanrdp::HostServer host(QStringLiteral("secret"));
+    QVERIFY(host.listen(0));
+    w.startConnect(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
+    QTRY_VERIFY(w.clientReady());
+    auto *renderer = w.screenRenderer();
+    QVERIFY(renderer);
+    QImage frame(640, 360, QImage::Format_ARGB32);
+    frame.fill(Qt::black);
+    renderer->setFrame(frame);
+    QTRY_VERIFY2(!bar->isVisible(), "单格有画面后默认应当自动收起");
 
     toggle->trigger();
-    QVERIFY2(!bar->isVisible(), "取消勾选后悬浮条应当隐藏");
+    QVERIFY(toggle->isChecked());
+    QVERIFY2(bar->isVisible(), "勾选「常显」后应当立刻显示");
     QVERIFY2(w.centralWidget() != nullptr, "条隐藏后画面区必须还在");
 
     toggle->trigger();
-    QVERIFY2(bar->isVisible(), "再勾选应当恢复显示");
+    QVERIFY(!toggle->isChecked());
+    QTRY_VERIFY2(!bar->isVisible(), "取消「常显」后应当回到自动隐藏");
+}
+
+// 方案 C：条平时隐藏，鼠标**无按键**移到顶部热区悬停约 250 ms 才唤出；离开约 1 s 收起。
+// 按住鼠标（拖拽 / 准备点远端顶部）时绝不唤出 —— 否则条会盖住目标、把这次点击抢走。
+void TestMainWindowUi::overlayBarAutoHidesAndRevealsInHotZone()
+{
+    MainWindow w(testLogPath());
+    w.resize(1100, 760);
+    w.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&w));
+    QTest::qWait(50);
+
+    lanrdp::HostServer host(QStringLiteral("secret"));
+    QVERIFY(host.listen(0));
+    w.startConnect(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
+    QTRY_VERIFY(w.clientReady());
+
+    auto *renderer = w.screenRenderer();
+    auto *bar      = w.overlayBar();
+    QVERIFY(renderer && bar);
+    QTRY_VERIFY(renderer->width() > 100 && renderer->height() > 100);
+
+    // 真光标停到菜单栏（画面控件之外）—— 否则测试机鼠标恰好停在条上时
+    // cursorOnBar() 会保活条；停在画面内则真鼠标移动事件可能晚到、冲掉下面的悬停态。
+    QCursor::setPos(w.menuBar()->mapToGlobal(QPoint(2, 2)));
+    QCoreApplication::processEvents();
+    QTest::qWait(150);
+
+    QImage frame(1600, 900, QImage::Format_ARGB32);
+    frame.fill(Qt::black);
+    renderer->setFrame(frame);
+    QTRY_VERIFY2(!bar->isVisible(), "有画面的单格默认应当自动收起条");
+
+    const auto moveTo = [renderer](const QPoint &p, Qt::MouseButtons buttons) {
+        QMouseEvent ev(QEvent::MouseMove, QPointF(p),
+                       QPointF(renderer->mapToGlobal(p)), Qt::NoButton, buttons,
+                       Qt::NoModifier);
+        QCoreApplication::sendEvent(renderer, &ev);
+    };
+    const QPoint hot(renderer->width() / 2, 10);
+    QVERIFY2(hot.y() < lanrdp::ScreenOverlayBar::hotZoneHeight(), "测试点应在顶部热区内");
+    const QPoint outside(renderer->width() / 2, renderer->height() / 2);
+
+    // 按住鼠标进热区：不唤出
+    moveTo(hot, Qt::LeftButton);
+    QTest::qWait(450);
+    QVERIFY2(!bar->isVisible(), "按住鼠标时热区不应唤出条（不能抢远端顶部点击）");
+
+    // 松开后无按键悬停热区：约 250 ms 后唤出
+    moveTo(hot, Qt::NoButton);
+    QTRY_VERIFY_WITH_TIMEOUT(bar->isVisible(), 1500);
+
+    // 移出热区：约 1 s 后收起
+    moveTo(outside, Qt::NoButton);
+    QTRY_VERIFY_WITH_TIMEOUT(!bar->isVisible(), 2500);
+}
+
+// 方案 C 的强制常显分支：空态 / 断线（保留最后一帧）/ 多格 / 菜单与对话框打开期间。
+// 另验【设置… → 隐藏悬浮操作条】——彻底隐藏（热区也不唤出），并把菜单「常显」项置灰。
+void TestMainWindowUi::overlayBarAutoHideSuspendedForMultiViewAndDisconnect()
+{
+    MainWindow w(testLogPath());
+    w.resize(1100, 760);
+    w.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&w));
+    QTest::qWait(50);
+
+    auto *bar    = w.overlayBar();
+    auto *toggle = w.findChild<QAction *>(QStringLiteral("actionToggleOverlayBar"));
+    QVERIFY(bar && toggle);
+
+    // 空态：设置里「隐藏悬浮操作条」⇒ 彻底隐藏 + 菜单项置灰；取消后恢复
+    lanrdp::SettingsDialog::Config cfg;
+    cfg.overlayBarHidden = true;
+    w.applySettings(cfg);
+    QVERIFY2(bar->isHidden(), "设置里隐藏后条应当彻底隐藏");
+    QVERIFY2(!toggle->isEnabled(),
+             "彻底隐藏时「常显」菜单项应当置灰（否则按 Ctrl+L 看似没反应）");
+    cfg.overlayBarHidden = false;
+    w.applySettings(cfg);
+    QVERIFY2(bar->isVisible(), "取消彻底隐藏后条恢复显示");
+    QVERIFY(toggle->isEnabled());
+
+    // 单格连上 + 有画面 ⇒ 自动隐藏；断线（保留最后一帧）⇒ 强制显示
+    lanrdp::HostServer host(QStringLiteral("secret"));
+    QVERIFY(host.listen(0));
+    w.startConnect(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
+    QTRY_VERIFY(w.clientReady());
+    auto *renderer = w.screenRenderer();
+    QVERIFY(renderer);
+    renderer->setFrame(QImage(320, 240, QImage::Format_ARGB32));
+    QTRY_VERIFY2(!bar->isVisible(), "单格有画面后应当自动收起");
+
+    w.viewAt(0)->disconnectButton()->click();
+    QTRY_VERIFY(renderer->isStale());
+    QVERIFY2(renderer->hasFrame(), "断线格会保留最后一帧");
+    QTRY_VERIFY2(bar->isVisible(), "断线格必须常显（重连 / 关闭出口不能被藏起来）");
+
+    // 重连回单格有画面 ⇒ 再次自动隐藏；再加一格（多格）⇒ 一律常显
+    w.viewAt(0)->retryButton()->click();
+    QTRY_VERIFY(w.clientReady());
+    QTRY_VERIFY2(!bar->isVisible(), "重连回单格有画面后应当再次自动收起");
+
+    w.viewAt(0)->connectButton()->click();
+    QTRY_COMPARE(w.viewCount(), 2);
+    QVERIFY2(w.viewAt(0)->bar()->isVisible(),
+             "多格时条不自动隐藏（选中与状态点要看得见）");
+
+    w.viewAt(1)->closeCellButton()->click();
+    QTRY_COMPARE(w.viewCount(), 1);
+    QTRY_VERIFY2(!w.viewAt(0)->bar()->isVisible(), "回到单格后恢复自动隐藏");
 }
 
 // 状态栏是 statusBar() 的永久控件，独立于悬浮条 —— 收起条不该把 fps/Mbps 一起带走。
@@ -1591,7 +1792,7 @@ void TestMainWindowUi::settingsDialogHoldsTheGlobalSwitches()
 {
     lanrdp::SettingsDialog dlg({});
 
-    // 七项都要在。少一项的后果是「这个开关在界面上不存在」，比多一项严重得多。
+    // 八项都要在。少一项的后果是「这个开关在界面上不存在」，比多一项严重得多。
     struct Expect {
         const char *name;
         const char *what;
@@ -1605,6 +1806,7 @@ void TestMainWindowUi::settingsDialogHoldsTheGlobalSwitches()
         {"singleInstanceCheck", "同时只开一个窗口", false},
         {"autoStartCheck", "开机后自动开始等待连接", false},
         {"inputCheck", "键鼠控制", false},
+        {"overlayBarHiddenCheck", "隐藏悬浮操作条", false},
     };
 
     for (const auto &e : expects) {
@@ -1619,12 +1821,22 @@ void TestMainWindowUi::settingsDialogHoldsTheGlobalSwitches()
     // 声音默认开 —— 默认关会变成「明明连着却听不见」这种无从解释的现象。
 
     // 七项里只有「键鼠控制」不落盘，必须在界面上说清，否则用户会以为它也被记住了。
+    // 逐项落盘说明里的例外：键鼠控制与悬浮操作条显隐（不记住），其余自动保存。
     auto *footnote = dlg.findChild<QLabel *>(QStringLiteral("formFootnote"));
     QVERIFY2(footnote, "要有一句总说明：哪些会被保存");
     QVERIFY2(footnote->text().contains(QStringLiteral("自动保存")),
              "总说明要交代「会被保存」");
     QVERIFY2(footnote->text().contains(QStringLiteral("键鼠控制")),
-             "总说明要点出唯一的例外是键鼠控制");
+             "总说明要点出键鼠控制不记住");
+    QVERIFY2(footnote->text().contains(QStringLiteral("悬浮操作条")),
+             "总说明要点出悬浮操作条显隐也不记住");
+
+    // 新开关的初值与回读
+    lanrdp::SettingsDialog::Config hiddenCfg;
+    hiddenCfg.overlayBarHidden = true;
+    lanrdp::SettingsDialog hiddenDlg(hiddenCfg);
+    QVERIFY(hiddenDlg.config().overlayBarHidden);
+    QVERIFY(!dlg.config().overlayBarHidden);
 
     // 反证：每个开关后面**不许**再跟一行解释。复选框上的文字本身就是说明，
     // 再补一句「断开后按 1–30 秒递增间隔重试」这类文字只会让七项变成十四行。

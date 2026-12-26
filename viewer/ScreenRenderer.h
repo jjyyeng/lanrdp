@@ -14,6 +14,7 @@
 class QDragEnterEvent;
 class QDragLeaveEvent;
 class QDropEvent;
+class QFocusEvent;
 class QKeyEvent;
 class QMouseEvent;
 class QMimeData;
@@ -81,9 +82,10 @@ public:
                                   quint16 normW, quint16 normH);
 
     // 把当前**所有**按下的键 / 鼠标键各补一次抬起，然后清空集合。
-    // 幂等（集合为空时是 no-op）。三个调用时机：关开关 / 关格 / 令牌丢失。
-    // ⚠️ 刻意**不**在失焦时调用 —— Qt 里点悬浮条就会让本控件失焦，
-    // 那会把用户正常按住的键松掉。
+    // 幂等（集合为空时是 no-op）。调用时机：关开关 / 关格 / 令牌丢失 /
+    // 本窗口失去激活（focusOutEvent 且 reason == ActiveWindowFocusReason）。
+    // ⚠️ 窗口内失焦（点悬浮条 MouseFocusReason / 菜单栏 MenuBarFocusReason）**不**补发 ——
+    // 那只是焦点在窗口内挪动，用户可能还按着键。
     void releaseAllPressed();
 
     // 无画面时的提示文字。
@@ -100,8 +102,18 @@ public:
     void setStaleText(const QString &text);
     QString staleText() const { return staleText_; }
 
+    // 被控端开启了隐私遮挡（协议 v11 `SCREEN_CURTAIN`）：整块画面盖黑 + 说明文案。
+    // 被控端也会送一帧纯黑 IDR，这里再盖一层是双保险（旧帧 / 动画残留不会露出来），
+    // 同时告诉用户「不是断线，是对方主动遮挡」。
+    void setCurtained(bool on);
+    bool isCurtained() const { return curtained_; }
+
     // 纯函数：把 frameSize 等比缩放进 widgetSize 后的目标矩形（居中）。
     static QRect scaledTargetRect(const QSize &frameSize, const QSize &widgetSize);
+
+    // 当前画面等比缩放后落在控件内的矩形（letterbox 后的实际画面区）。
+    // 无画面时返回空矩形 —— 调用方（悬浮条定位）据此退回「整格」布局。
+    QRect pictureRect() const;
 
     // 纯函数：控件坐标 -> 画面内归一化坐标（0..65535）。
     // 落在 letterbox 留白区或控件外时钳到边界；画面/控件尺寸非法时返回 false。
@@ -116,6 +128,10 @@ public:
     static QString firstLocalFile(const QMimeData *mime);
 
 signals:
+    // 画面矩形变了（首帧、帧尺寸 / 宽高比变化、清屏）。控件自身 resize 不走它 ——
+    // 那是子控件各自父 resize 事件的事。悬浮条靠它重新对齐到画面矩形。
+    void pictureRectChanged();
+
     void mouseMoved(quint16 nx, quint16 ny);
     // 按键 / 滚轮都带**最后一次**归一化坐标：被控端的 SendInput 对按键 / 滚轮
     // 默认打在系统当前光标处，不带坐标就会落在远端的旧位置。
@@ -147,6 +163,8 @@ protected:
     void wheelEvent(QWheelEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void keyReleaseEvent(QKeyEvent *event) override;
+    // 本窗口失去激活（开始菜单 / 切到别的程序）：抬起会被系统送给新窗口，收不到就卡键。
+    void focusOutEvent(QFocusEvent *event) override;
 
 private:
     // 返回 true 表示已消费该事件（无论是否真的产生了远程事件）。
@@ -205,6 +223,9 @@ private:
 
     // 最后一帧的灰显
     bool    stale_        = false;
+
+    // 被控端隐私遮挡中（整块画面盖黑）
+    bool    curtained_    = false;
     QString staleText_    = QStringLiteral(
         "● 已断开：画面停在最后一帧\n（条上可【重连】或【关闭】这一格）");
 };

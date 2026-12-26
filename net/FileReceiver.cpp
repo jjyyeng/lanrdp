@@ -161,10 +161,11 @@ void FileReceiver::handleHeader(Source from, const QByteArray &payload)
     // 两道准入检查都放在**建文件之前**：宁可一个字节都不收，
     // 也不要先落一个注定写不完的残file。
     if (maxFileSize_ > 0 && header->totalSize > maxFileSize_) {
-        emit finished(false, QString(),
-                      QStringLiteral("文件超过接收上限（%1 字节 > %2 字节）")
-                          .arg(header->totalSize)
-                          .arg(maxFileSize_));
+        const QString why = QStringLiteral("文件超过接收上限（%1 字节 > %2 字节）")
+                                .arg(header->totalSize)
+                                .arg(maxFileSize_);
+        emit finished(false, QString(), why);
+        emit resultReady(from, header->transferId, false, why);
         return;
     }
 
@@ -174,19 +175,21 @@ void FileReceiver::handleHeader(Source from, const QByteArray &payload)
         const bool over = used > maxSessionBytes_
                           || header->totalSize > maxSessionBytes_ - used;
         if (over) {
-            emit finished(false, QString(),
-                          QStringLiteral("超过本次连接的接收总量上限（已收 %1 字节，本文件 %2 字节，上限 %3 字节）")
-                              .arg(used)
-                              .arg(header->totalSize)
-                              .arg(maxSessionBytes_));
+            const QString why = QStringLiteral("超过本次连接的接收总量上限（已收 %1 字节，本文件 %2 字节，上限 %3 字节）")
+                                    .arg(used)
+                                    .arg(header->totalSize)
+                                    .arg(maxSessionBytes_);
+            emit finished(false, QString(), why);
+            emit resultReady(from, header->transferId, false, why);
             return;
         }
     }
 
     QDir dir(downloadDir_);
     if (!dir.exists() && !dir.mkpath(QStringLiteral("."))) {
-        emit finished(false, QString(),
-                      QStringLiteral("接收目录不可用：%1").arg(downloadDir_));
+        const QString why = QStringLiteral("接收目录不可用：%1").arg(downloadDir_);
+        emit finished(false, QString(), why);
+        emit resultReady(from, header->transferId, false, why);
         return;
     }
 
@@ -194,10 +197,11 @@ void FileReceiver::handleHeader(Source from, const QByteArray &payload)
     const QStorageInfo storage(dir.absolutePath());
     if (storage.isValid() && storage.bytesAvailable() >= 0
         && header->totalSize > quint64(storage.bytesAvailable())) {
-        emit finished(false, QString(),
-                      QStringLiteral("接收目录剩余空间不足（需要 %1 字节，可用 %2 字节）")
-                          .arg(header->totalSize)
-                          .arg(storage.bytesAvailable()));
+        const QString why = QStringLiteral("接收目录剩余空间不足（需要 %1 字节，可用 %2 字节）")
+                                .arg(header->totalSize)
+                                .arg(storage.bytesAvailable());
+        emit finished(false, QString(), why);
+        emit resultReady(from, header->transferId, false, why);
         return;
     }
 
@@ -214,8 +218,10 @@ void FileReceiver::handleHeader(Source from, const QByteArray &payload)
     // 候选名耗尽时 uniquifyFileName 返回空 —— 必须失败，
     // 绝不能回落到原名（那会 Truncate 掉用户已有的同名文件）。
     if (unique.isEmpty()) {
-        emit finished(false, QString(),
-                      QStringLiteral("同名文件过多，无法为 %1 找到可用文件名").arg(safe));
+        const QString why =
+            QStringLiteral("同名文件过多，无法为 %1 找到可用文件名").arg(safe);
+        emit finished(false, QString(), why);
+        emit resultReady(from, header->transferId, false, why);
         return;
     }
 
@@ -225,8 +231,10 @@ void FileReceiver::handleHeader(Source from, const QByteArray &payload)
     // 也只可能**失败**，绝不会截断一个已有文件。
     auto file = std::make_unique<QFile>(path);
     if (!file->open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
-        emit finished(false, path,
-                      QStringLiteral("无法写入接收目录：%1").arg(file->errorString()));
+        const QString why =
+            QStringLiteral("无法写入接收目录：%1").arg(file->errorString());
+        emit finished(false, path, why);
+        emit resultReady(from, header->transferId, false, why);
         return;
     }
 
@@ -356,7 +364,8 @@ void FileReceiver::handleCancel(Source from, const QByteArray &payload)
     if (!id || *id != t.transferId)
         return;   // 载荷非法 / 不是这一笔（迟到的旧取消），忽略
 
-    conclude(from, false, QStringLiteral("对方取消了发送"));
+    // 发送端已主动取消并本地收场，不必再回 FILE_RESULT。
+    conclude(from, false, QStringLiteral("对方取消了发送"), false);
 }
 
 void FileReceiver::abort(Source from)
@@ -364,7 +373,7 @@ void FileReceiver::abort(Source from)
     if (from) {
         auto it = transfers_.find(from);
         if (it != transfers_.end() && it->second && it->second->state == State::Receiving)
-            conclude(from, false, QStringLiteral("传输中断，已丢弃未完成的文件"));
+            conclude(from, false, QStringLiteral("传输中断，已丢弃未完成的文件"), false);
         // 连接没了 ⇒ 它的累计额度也归零（下次重连是一条新会话，重新计数）。
         sessionReceived_.erase(from);
         if (lastActive_ == from)
@@ -379,11 +388,11 @@ void FileReceiver::abort(Source from)
             keys.append(entry.first);
     }
     for (Source s : keys)
-        conclude(s, false, QStringLiteral("传输中断，已丢弃未完成的文件"));
+        conclude(s, false, QStringLiteral("传输中断，已丢弃未完成的文件"), false);
     sessionReceived_.clear();
 }
 
-void FileReceiver::conclude(Source from, bool ok, const QString &message)
+void FileReceiver::conclude(Source from, bool ok, const QString &message, bool sendResult)
 {
     auto it = transfers_.find(from);
     if (it == transfers_.end() || !it->second)
@@ -391,6 +400,8 @@ void FileReceiver::conclude(Source from, bool ok, const QString &message)
 
     Transfer &t = *it->second;
     const QString path = t.targetPath;
+    // 回执（FILE_RESULT）要用：清字段之前先记下这一笔的 transferId。
+    const std::uint32_t resultTransferId = t.transferId;
     // 只有**成功收完**的文件才计入单连接累计额度；失败 / 中断的残file会被删，
     // 不占磁盘也就没必要占额度（也避免失败重试把正常额度耗光）。
     const quint64 finalizedSize = t.totalSize;
@@ -426,6 +437,11 @@ void FileReceiver::conclude(Source from, bool ok, const QString &message)
 
     if (ok)
         sessionReceived_[from] += finalizedSize;
+
+    // 先回执再 finished（顺序无协议要求；路由层在 finished 槽里可能立刻开新一笔，
+    // 此时回执必须以旧条目记下的 transferId 发出去）。
+    if (sendResult && from)
+        emit resultReady(from, resultTransferId, ok, ok ? QString() : message);
 
     emit finished(ok, path, message);
 }

@@ -37,6 +37,7 @@ add_library(lanrdp_core STATIC
     protocol/ScreenControl.cpp
     protocol/Cursor.cpp
     protocol/FileChannel.cpp
+    protocol/ScreenCurtain.cpp
     net/Session.cpp
     net/Auth.cpp
     # Phase 22（②⑭）：按来源 IP 分桶的登录失败退避（注入时钟的纯逻辑类）。
@@ -55,6 +56,8 @@ add_library(lanrdp_core STATIC
     net/ClientConnection.cpp
     host/ScreenCapturer.cpp
     host/ScreenStreamer.cpp
+    # P33：采集+编码生产者线程（有界帧队列 / 抓屏 / 编码 / 自愈），与 ScreenStreamer 消费者分离。
+    host/StreamProducer.cpp
     host/InputInjector.cpp
     # 被控端宿主边界（监听 + 会话池 + 抓屏编码 + 注入 + 文件 + 令牌）。
     # 不依赖 QWidget / QClipboard，故进 core —— 也便于单独单测。
@@ -260,6 +263,12 @@ lanrdp_add_test(test_frame
 # 文件通道（协议 v9）：握手载荷编解码 / 票据帧 / 帧分类边界
 lanrdp_add_test(test_filechannel
     SOURCES tests/test_filechannel.cpp
+    LABELS "unit"
+)
+
+# 协议 v11 新帧编解码：FILE_RESULT（27）/ SCREEN_CURTAIN（28）
+lanrdp_add_test(test_protocol_v11
+    SOURCES tests/test_protocol_v11.cpp
     LABELS "unit"
 )
 

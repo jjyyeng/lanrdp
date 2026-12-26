@@ -700,6 +700,10 @@ SettingsDialog::SettingsDialog(const Config &initial, QWidget *parent)
     input_->setObjectName(QStringLiteral("inputCheck"));
     input_->setChecked(initial.inputEnabled);
 
+    overlayBarHidden_ = new QCheckBox(tr("隐藏悬浮操作条"), this);
+    overlayBarHidden_->setObjectName(QStringLiteral("overlayBarHiddenCheck"));
+    overlayBarHidden_->setChecked(initial.overlayBarHidden);
+
     // 发送限速：预设档位（不自定义），0 = 不限。它不是开关，单占一行「标签 + 下拉」。
     auto *rateRow   = new QHBoxLayout;
     auto *rateLabel = new QLabel(tr("发送限速"), this);
@@ -732,10 +736,10 @@ SettingsDialog::SettingsDialog(const Config &initial, QWidget *parent)
     connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
-    // 七个开关里只有「键鼠控制」不记住，这句是唯一必须留在界面上的说明 ——
+    // 八个开关里「键鼠控制」与「隐藏悬浮操作条」不记住，这句是唯一必须留在界面上的说明 ——
     // 它不是对某个选项的解释，而是对「例外」的声明：不说，用户会以为下次开程序
-    // 自己昨天勾过的操作权限还在。
-    auto *footnote = new QLabel(tr("以上设置会自动保存，键鼠控制除外。"), this);
+    // 自己昨天勾过的操作权限 / 隐藏掉的条还在。
+    auto *footnote = new QLabel(tr("以上设置会自动保存，键鼠控制与悬浮操作条显隐除外。"), this);
     footnote->setObjectName(QStringLiteral("formFootnote"));
     // 不换行：换行会让人以为那是两段说明，也会让 QLabel 的 sizeHint 变得不可预测
     // （窗口宽度要按「最长一行」算，就得让它老实报出这一行的真实宽度）。
@@ -754,6 +758,7 @@ SettingsDialog::SettingsDialog(const Config &initial, QWidget *parent)
     box->addWidget(singleInstance_);
     box->addWidget(autoStart_);
     box->addWidget(input_);
+    box->addWidget(overlayBarHidden_);
     rateRow->addWidget(rateLabel);
     rateRow->addWidget(rateLimit_, 1);
     box->addSpacing(4);
@@ -773,6 +778,7 @@ SettingsDialog::Config SettingsDialog::config() const
     c.singleInstance = singleInstance_->isChecked();
     c.autoStart      = autoStart_->isChecked();
     c.inputEnabled   = input_->isChecked();
+    c.overlayBarHidden = overlayBarHidden_->isChecked();
     c.sendRateLimit  = rateLimit_->currentData().toULongLong();
     return c;
 }

@@ -289,6 +289,9 @@ private:
     // 只在三处调用：某连接鉴权通过、收到 SCREEN_SELECT 之后、状态需要校正时。
     // 一份权威状态发给所有人，控制端之间就不可能对「现在推的是哪块」有分歧。
     void broadcastScreenList();
+    // 协议 v11：把隐私遮挡状态（SCREEN_CURTAIN）广播给所有已鉴权控制会话。
+    // 只在开启 / 解除遮挡时调用；遮挡期间新连入的会话在 handleAuthenticated 里单独补发。
+    void broadcastScreenCurtain(bool on);
     // 处理一次选屏**请求**：校验 → 生效（或拒绝）→ 无论成败都回一份新状态。
     void applyScreenSelect(quint8 index);
     // 把实时枚举结果转成线上用的几何（按值，可跨线程带）。

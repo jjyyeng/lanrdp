@@ -10,6 +10,7 @@ namespace lanrdp {
 
 class Session;
 class FileSender;
+struct FileResult;
 
 // 把一批文件发给**一条会话**的串行队列。
 //
@@ -47,6 +48,10 @@ public:
 
     bool busy() const;
     int  pendingCount() const { return int(queue_.size()); }
+
+    // 协议 v11：把收到的 FILE_RESULT 回执转给在途的 FileSender（transferId 不匹配 /
+    // 不在等回执时由 FileSender 自己忽略）。由文件通道路由层调用。
+    void onResult(const FileResult &result);
 
     // 中止在途那份并清空队列（不留半批）。会话要没了 / 用户主动断开时调用。
     void abort();

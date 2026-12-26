@@ -3,13 +3,14 @@
 #include "protocol/FileChannel.h"
 #include "protocol/Frame.h"
 
-// 协议 v9 文件通道 + v10 口令 KDF：文件通道握手载荷编解码 + FILE_CHANNEL_TICKET 帧 + 帧分类边界。
+// 协议 v9 文件通道 + v10 口令 KDF + v11 文件回执 / 遮挡状态帧：
+// 文件通道握手载荷编解码 + FILE_CHANNEL_TICKET 帧 + 帧分类边界。
 class TestFileChannel : public QObject
 {
     Q_OBJECT
 
 private slots:
-    void versionIsTen();
+    void versionIsEleven();
     void emptyHandshakeReqDecodesAsControl();
     void fileHelloRoundTrips();
     void rejectsMalformedHello();
@@ -21,11 +22,14 @@ private slots:
     void ticketFrameIsNotFileRelated();
 };
 
-void TestFileChannel::versionIsTen()
+void TestFileChannel::versionIsEleven()
 {
-    // v9 文件通道 / v10 口令 KDF；帧类型 26 保持不变。
-    QCOMPARE(lanrdp::kVersion, quint8(10));
+    // v9 文件通道 / v10 口令 KDF / v11 FILE_RESULT + SCREEN_CURTAIN；
+    // 帧类型 26 保持不变，27 / 28 为 v11 新增。
+    QCOMPARE(lanrdp::kVersion, quint8(11));
     QCOMPARE(static_cast<std::uint8_t>(lanrdp::FrameType::FileChannelTicket), std::uint8_t(26));
+    QCOMPARE(static_cast<std::uint8_t>(lanrdp::FrameType::FileResult), std::uint8_t(27));
+    QCOMPARE(static_cast<std::uint8_t>(lanrdp::FrameType::ScreenCurtain), std::uint8_t(28));
 }
 
 void TestFileChannel::emptyHandshakeReqDecodesAsControl()
@@ -117,6 +121,7 @@ void TestFileChannel::isFileRelatedFrameBoundaries()
     QVERIFY(isFile(lanrdp::FrameType::FileChunk));
     QVERIFY(isFile(lanrdp::FrameType::FileEnd));
     QVERIFY(isFile(lanrdp::FrameType::FileCancel));
+    QVERIFY(isFile(lanrdp::FrameType::FileResult));
 
     QVERIFY(!isFile(lanrdp::FrameType::HandshakeReq));
     QVERIFY(!isFile(lanrdp::FrameType::HandshakeOk));

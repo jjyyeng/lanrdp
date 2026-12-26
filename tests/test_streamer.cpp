@@ -10,6 +10,13 @@
 #include "protocol/Frame.h"
 #include "protocol/H264Frame.h"
 #include "protocol/ScreenFrame.h"
+#include "viewer/H264Decoder.h"
+
+#include <QElapsedTimer>
+#include <QThread>
+#include <QTimer>
+
+#include <atomic>
 
 // 抓屏流分发到 Session
 class TestStreamer : public QObject
@@ -37,6 +44,12 @@ private slots:
     void congestionDetectedWithoutNewFrames();
     void rawPathAlsoThrottlesFps();
 
+    // S4-1：自适应信号按目标独立判定（超上限 / 等关键帧的慢端不参与全局调节，
+    // 全部目标都超上限时回退全体 max）
+    void congestedTargetDoesNotLowerGlobalBitrate();
+    void allTargetsCongestedStillLowersBitrate();
+    void eligibleTargetBacklogStillAdapts();
+
     // 背压阈值必须按编码方式分口径（裸帧一帧 33 MB，H.264 一帧几十 KB）
     void pendingLimitTracksCodecAndBitrate();
 
@@ -60,11 +73,25 @@ private slots:
 
     // 隐私遮挡：暂停期间不抓不发，恢复必须强制 IDR
     void pauseStopsFramesAndResumeForcesKeyframe();
+    // v11 隐私遮挡：进入时发恰好一帧纯黑 IDR，之后不抓不发；解除重建编码器
+    void curtainSendsSingleBlackKeyframeThenStops();
 
     // 远端光标（v8）：位置 / 形状是状态帧，只在变化时广播；新目标补发；暂停收起
     void cursorStateBroadcastOnlyWhenChanged();
     void pauseHidesCursorAndResumeResends();
     void newTargetGetsCurrentCursorState();
+
+    // ---- P33：拆两条线程（采集+编码 / socket+注入）----
+    // 有界帧队列（容量 1）：满时丢最旧，绝不无界积压
+    void frameQueueIsBoundedAndDropsOldest();
+    // 抓屏（含编码）必须跑在生产者线程，而不是宿主线程
+    void captureRunsOnProducerThread();
+    // 慢抓屏不得把宿主线程的事件循环一起堵住
+    void slowCaptureDoesNotBlockHostThread();
+    // 析构要等生产者收尾，但有界（慢抓屏期间也不能卡死）
+    void destructorStopsProducerBounded();
+    // 停止后不再产出帧；重启能恢复
+    void stopStopsProductionAndRestartResumes();
 };
 
 namespace {
@@ -137,6 +164,24 @@ CursorTally tallyCursorFrames(const QByteArray &bytes)
         consumed = 0;
     }
     return t;
+}
+
+// 解析一段字节流里的全部 SCREEN_FRAME_H264 帧（不完整的尾帧直接忽略）。
+QVector<lanrdp::H264Frame> collectH264Frames(const QByteArray &bytes)
+{
+    QVector<lanrdp::H264Frame> out;
+    QByteArray                 copy = bytes;
+    qsizetype                  consumed = 0;
+    lanrdp::Frame              frame;
+    while (lanrdp::Frame::tryParse(copy, &frame, &consumed) == lanrdp::ParseStatus::Ok) {
+        if (frame.type == static_cast<quint8>(lanrdp::FrameType::ScreenFrameH264)) {
+            if (const auto h264 = lanrdp::decodeH264Frame(frame.payload))
+                out.append(*h264);
+        }
+        copy.remove(0, consumed);
+        consumed = 0;
+    }
+    return out;
 }
 
 } // namespace
@@ -660,6 +705,104 @@ void TestStreamer::rawPathAlsoThrottlesFps()
 }
 
 // ---------------------------------------------------------------------------
+// S4-1：自适应信号按目标独立判定
+//
+// 病灶：applyAdaptiveStep 取**全体目标** pendingBytes 的 max。一个超上限
+// （已被逐目标跳帧）或正在等关键帧的慢端，其积压会把全局码率 / 帧率一路砍到
+// 地板（0.5 Mbps / 5 fps），其余健康观众跟着掉质；同时「降码率→排空」还会把
+// 慢端自己的 5 s 拥塞计时清零，使它永远不被踢出。
+// ---------------------------------------------------------------------------
+
+// 单个慢端超上限：它被跳帧，但不得把全局码率 / 帧率拉低。
+void TestStreamer::congestedTargetDoesNotLowerGlobalBitrate()
+{
+    QTcpServer serverA, serverB;
+    QTcpSocket clientA, clientB;
+    QTcpSocket *sideA = makeLoopbackServerSide(&serverA, &clientA);
+    QTcpSocket *sideB = makeLoopbackServerSide(&serverB, &clientB);
+    QVERIFY(sideA != nullptr);
+    QVERIFY(sideB != nullptr);
+    lanrdp::Session fast(sideA), slow(sideB);
+
+    lanrdp::ScreenStreamer streamer;
+    streamer.setSource([](QImage *out) { *out = makeImage(320, 240); return lanrdp::CaptureStatus::Ok; });
+    streamer.setIntervalMs(30);
+    streamer.setH264Params(30, 8 * 1000 * 1000, 2);
+    streamer.setCodec(lanrdp::StreamCodec::H264);
+    // fast 无积压；slow 3 MB > 逐目标上限（8 Mbps × 0.75 s = 750 KB）⇒ 会被跳帧
+    streamer.setPendingSourceFor(&fast, []() { return qint64(0); });
+    streamer.setPendingSourceFor(&slow, []() { return qint64(3 * 1024 * 1024); });
+    streamer.addTarget(&fast);
+    streamer.addTarget(&slow);
+
+    streamer.start();
+    QTRY_VERIFY_WITH_TIMEOUT(streamer.h264Active(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(streamer.targetAwaitsKeyframe(&slow), 5000);
+    QTest::qWait(300);   // 多给几个 tick，确认全局码率 / 帧率没有被慢端拉动
+
+    QCOMPARE(streamer.adaptiveBitrate(), 8 * 1000 * 1000);
+    QCOMPARE(streamer.intervalMs(), 30);
+    streamer.stop();
+}
+
+// 全部目标都超上限：回退全体 max，不掩盖真正的全网拥塞。
+void TestStreamer::allTargetsCongestedStillLowersBitrate()
+{
+    QTcpServer serverA, serverB;
+    QTcpSocket clientA, clientB;
+    QTcpSocket *sideA = makeLoopbackServerSide(&serverA, &clientA);
+    QTcpSocket *sideB = makeLoopbackServerSide(&serverB, &clientB);
+    QVERIFY(sideA != nullptr);
+    QVERIFY(sideB != nullptr);
+    lanrdp::Session a(sideA), b(sideB);
+
+    lanrdp::ScreenStreamer streamer;
+    streamer.setSource([](QImage *out) { *out = makeImage(320, 240); return lanrdp::CaptureStatus::Ok; });
+    streamer.setIntervalMs(30);
+    streamer.setH264Params(30, 8 * 1000 * 1000, 2);
+    streamer.setCodec(lanrdp::StreamCodec::H264);
+    streamer.setPendingSourceFor(&a, []() { return qint64(3 * 1024 * 1024); });
+    streamer.setPendingSourceFor(&b, []() { return qint64(4 * 1024 * 1024); });
+    streamer.addTarget(&a);
+    streamer.addTarget(&b);
+
+    streamer.start();
+    QTRY_VERIFY_WITH_TIMEOUT(streamer.h264Active(), 5000);
+    // 断言在 5 s 踢出之前完成：全部目标都超上限时照样降码率
+    QTRY_VERIFY_WITH_TIMEOUT(streamer.adaptiveBitrate() < 8 * 1000 * 1000, 3000);
+    streamer.stop();
+}
+
+// 未超上限的目标（哪怕积压高于高水位）仍然照常触发自适应 —— 排除逻辑不能把
+// 正常信号一起过滤掉。
+void TestStreamer::eligibleTargetBacklogStillAdapts()
+{
+    QTcpServer serverA, serverB;
+    QTcpSocket clientA, clientB;
+    QTcpSocket *sideA = makeLoopbackServerSide(&serverA, &clientA);
+    QTcpSocket *sideB = makeLoopbackServerSide(&serverB, &clientB);
+    QVERIFY(sideA != nullptr);
+    QVERIFY(sideB != nullptr);
+    lanrdp::Session a(sideA), b(sideB);
+
+    lanrdp::ScreenStreamer streamer;
+    streamer.setSource([](QImage *out) { *out = makeImage(320, 240); return lanrdp::CaptureStatus::Ok; });
+    streamer.setIntervalMs(30);
+    streamer.setH264Params(30, 8 * 1000 * 1000, 2);
+    streamer.setCodec(lanrdp::StreamCodec::H264);
+    // a：500 KB 介于高水位（≈333 KB）与逐目标上限（750 KB）之间 ⇒ 仍在参与调节
+    streamer.setPendingSourceFor(&a, []() { return qint64(500 * 1024); });
+    streamer.setPendingSourceFor(&b, []() { return qint64(0); });
+    streamer.addTarget(&a);
+    streamer.addTarget(&b);
+
+    streamer.start();
+    QTRY_VERIFY_WITH_TIMEOUT(streamer.h264Active(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(streamer.adaptiveBitrate() < 8 * 1000 * 1000, 5000);
+    streamer.stop();
+}
+
+// ---------------------------------------------------------------------------
 // 背压阈值必须按编码方式分口径
 //
 // 病灶：`kMaxPendingBytes = 8 MB` 是照 4K **裸帧**（一帧 33 MB）定的。
@@ -1103,6 +1246,104 @@ void TestStreamer::pauseStopsFramesAndResumeForcesKeyframe()
     streamer.stop();
 }
 
+// v11 隐私遮挡：进入遮挡时控制端必须立刻看到黑屏，而不是停在最后一帧。
+// 契约：
+//   · setCurtain(true) 后**恰好**发一帧关键帧，内容是纯黑（Y=16 / UV=128 合成）；
+//   · 之后生产者停拍：不再抓屏、不再出任何帧（暂停前余帧也不许漏出）；
+//   · 解除时重建编码器：下一帧必为 IDR。
+void TestStreamer::curtainSendsSingleBlackKeyframeThenStops()
+{
+    QTcpServer  server;
+    QTcpSocket  client;
+    QTcpSocket *serverSide = makeLoopbackServerSide(&server, &client);
+    QVERIFY(serverSide != nullptr);
+    lanrdp::Session session(serverSide);
+
+    QByteArray received;
+    QObject::connect(&client, &QTcpSocket::readyRead,
+                     [&received, &client]() { received.append(client.readAll()); });
+
+    int captures = 0;
+    lanrdp::ScreenStreamer streamer;
+    streamer.setSource([&captures](QImage *out) {
+        ++captures;
+        *out = makeImage(64, 48);
+        return lanrdp::CaptureStatus::Ok;
+    });
+    streamer.setIntervalMs(10);
+    streamer.setCodec(lanrdp::StreamCodec::H264);
+    streamer.addTarget(&session);
+    streamer.start();
+
+    QTRY_VERIFY_WITH_TIMEOUT(!received.isEmpty(), 5000);
+    if (!streamer.h264Active())
+        QSKIP("本机没有可用的 H.264 编码器，跳过");
+    QTRY_VERIFY_WITH_TIMEOUT(!streamer.keyframeRequested(), 10000);
+
+    const int framesBefore = collectH264Frames(received).size();
+
+    streamer.setCurtain(true);
+    QVERIFY(streamer.isCurtained());
+    QVERIFY(streamer.isPaused());
+
+    // setCurtain 之前已经在路上的真实帧允许先到（状态帧会先让控制端盖黑遮罩），
+    // 但必须等到一帧「关键帧 + 纯黑」的黑帧；等到它之后不再许有任何帧。
+    auto lastFrameIsBlackKeyframe = [&received]() {
+        const QVector<lanrdp::H264Frame> frames = collectH264Frames(received);
+        if (frames.isEmpty() || !frames.last().keyframe)
+            return false;
+        lanrdp::H264Decoder decoder;
+        if (!decoder.open(int(frames.last().width), int(frames.last().height)))
+            return false;
+        QVector<QImage> images;
+        if (!decoder.decodeFrame(frames.last().bitstream, images) && images.isEmpty())
+            return false;
+        if (images.isEmpty())
+            decoder.flush(images);
+        if (images.isEmpty())
+            return false;
+        const QImage img = images.last();
+        const QPoint samples[] = { QPoint(0, 0), QPoint(img.width() / 2, img.height() / 2),
+                                   QPoint(img.width() - 1, img.height() - 1) };
+        for (const QPoint &pt : samples) {
+            const QColor c = img.pixelColor(pt);
+            if (!(c.red() < 40 && c.green() < 40 && c.blue() < 40))
+                return false;
+        }
+        return true;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(lastFrameIsBlackKeyframe(), 5000);
+    QTest::qWait(150);   // 留出时间看「多余帧」是否漏出
+
+    const QVector<lanrdp::H264Frame> frames = collectH264Frames(received);
+    QVERIFY2(frames.size() > framesBefore, "进入遮挡必须送出一帧黑画面");
+    QVERIFY2(lastFrameIsBlackKeyframe(), "黑帧之后又漏出了真实画面帧");
+    const lanrdp::H264Frame &curtainFrame = frames.last();
+    QVERIFY2(curtainFrame.keyframe, "遮挡黑帧必须是关键帧，控制端才能脱离旧参考帧");
+    QCOMPARE(curtainFrame.width, 64u);
+    QCOMPARE(curtainFrame.height, 48u);
+
+    // 遮挡期间：不抓屏、不再发任何帧
+    const int capturesAtCurtain = captures;
+    const int framesAtCurtain   = frames.size();
+    QTest::qWait(150);
+    QCOMPARE(captures, capturesAtCurtain);
+    QCOMPARE(collectH264Frames(received).size(), framesAtCurtain);
+
+    // 解除遮挡：恢复抓屏，且下一帧是 IDR
+    streamer.setCurtain(false);
+    QVERIFY(!streamer.isCurtained());
+    QVERIFY(!streamer.isPaused());
+    QVERIFY2(streamer.keyframeRequested(), "解除遮挡后必须强制 IDR");
+
+    QTRY_VERIFY_WITH_TIMEOUT(collectH264Frames(received).size() > framesAtCurtain, 5000);
+    const QVector<lanrdp::H264Frame> resumed = collectH264Frames(received);
+    QVERIFY(resumed.size() > framesAtCurtain);
+    QVERIFY2(resumed.at(framesAtCurtain).keyframe, "解除遮挡后的第一帧必须是关键帧");
+
+    streamer.stop();
+}
+
 void TestStreamer::cursorStateBroadcastOnlyWhenChanged()
 {
     QTcpServer  server;
@@ -1307,6 +1548,170 @@ void TestStreamer::newTargetGetsCurrentCursorState()
     QCOMPARE(tallyCursorFrames(receivedA).pos, 1);
     QCOMPARE(tallyCursorFrames(receivedA).shape, 1);
 
+    streamer.stop();
+}
+
+// ---------------------------------------------------------------------------
+// P33：拆两条线程（采集+编码 / socket+注入）
+// ---------------------------------------------------------------------------
+
+void TestStreamer::frameQueueIsBoundedAndDropsOldest()
+{
+    lanrdp::StreamFrameQueue one;   // 默认容量 1 帧
+    QCOMPARE(one.capacity(), 1);
+    QCOMPARE(one.size(), 0);
+
+    lanrdp::StreamPacket a;
+    a.width = 1;
+    lanrdp::StreamPacket b;
+    b.width = 2;
+    QVERIFY(!one.push(std::move(a)));   // 空队列不丢帧
+    QCOMPARE(one.size(), 1);
+    QVERIFY(one.push(std::move(b)));    // 满：丢最旧（a）并返回 true
+    QCOMPARE(one.size(), 1);
+    QCOMPARE(one.droppedCount(), quint64(1));
+
+    lanrdp::StreamPacket out;
+    QVERIFY(one.pop(&out));
+    QCOMPARE(out.width, 2);             // 留下的是最新的帧
+    QVERIFY(!one.pop(&out));
+    QCOMPARE(one.size(), 0);
+
+    // 容量 2：按 FIFO 丢最旧
+    lanrdp::StreamFrameQueue two(2);
+    lanrdp::StreamPacket p1; p1.width = 11;
+    lanrdp::StreamPacket p2; p2.width = 22;
+    lanrdp::StreamPacket p3; p3.width = 33;
+    QVERIFY(!two.push(std::move(p1)));
+    QVERIFY(!two.push(std::move(p2)));
+    QCOMPARE(two.size(), 2);
+    QVERIFY(two.push(std::move(p3)));
+    QCOMPARE(two.droppedCount(), quint64(1));
+    QVERIFY(two.pop(&out));
+    QCOMPARE(out.width, 22);
+    QVERIFY(two.pop(&out));
+    QCOMPARE(out.width, 33);
+    two.clear();
+    QCOMPARE(two.size(), 0);
+}
+
+void TestStreamer::captureRunsOnProducerThread()
+{
+    QTcpServer  server;
+    QTcpSocket  client;
+    QTcpSocket *serverSide = makeLoopbackServerSide(&server, &client);
+    QVERIFY(serverSide != nullptr);
+    lanrdp::Session session(serverSide);
+
+    std::atomic<QThread *> sourceThread{nullptr};
+
+    lanrdp::ScreenStreamer streamer;
+    streamer.setSource([&sourceThread](QImage *out) {
+        sourceThread.store(QThread::currentThread());
+        *out = makeImage(16, 16);
+        return lanrdp::CaptureStatus::Ok;
+    });
+    streamer.setIntervalMs(10);
+    streamer.addTarget(&session);
+    streamer.start();
+
+    QTRY_VERIFY_WITH_TIMEOUT(sourceThread.load() != nullptr, 5000);
+    QVERIFY2(sourceThread.load() != QThread::currentThread(),
+             "抓屏/编码必须离开宿主线程，跑在独立的生产者线程");
+    streamer.stop();
+}
+
+void TestStreamer::slowCaptureDoesNotBlockHostThread()
+{
+    QTcpServer  server;
+    QTcpSocket  client;
+    QTcpSocket *serverSide = makeLoopbackServerSide(&server, &client);
+    QVERIFY(serverSide != nullptr);
+    lanrdp::Session session(serverSide);
+
+    std::atomic<int> captures{0};
+
+    lanrdp::ScreenStreamer streamer;
+    streamer.setSource([&captures](QImage *out) {
+        captures.fetch_add(1);
+        QThread::msleep(70);   // 模拟慢抓屏/慢编码占住生产者线程
+        *out = makeImage(16, 16);
+        return lanrdp::CaptureStatus::Ok;
+    });
+    streamer.setIntervalMs(10);
+    streamer.addTarget(&session);
+
+    int          hostTicks = 0;
+    QTimer       ticker;
+    ticker.setInterval(5);
+    QObject::connect(&ticker, &QTimer::timeout, [&hostTicks]() { ++hostTicks; });
+    ticker.start();
+
+    streamer.start();
+    QTest::qWait(400);
+    ticker.stop();
+    streamer.stop();
+
+    QVERIFY2(captures.load() >= 1, "慢抓屏期间也应产出帧");
+    // 旧实现（抓屏与 socket/注入同线程）这 400 ms 里宿主定时器被 70 ms 的抓屏反复堵住；
+    // 拆线程后宿主线程应持续可调度（400 ms / 5 ms ≈ 80 次，放宽到 25）。
+    QVERIFY2(hostTicks >= 25,
+             qPrintable(QStringLiteral("宿主线程被慢抓屏堵住了：400 ms 只触发了 %1 次 5 ms 定时器")
+                            .arg(hostTicks)));
+}
+
+void TestStreamer::destructorStopsProducerBounded()
+{
+    QTcpServer  server;
+    QTcpSocket  client;
+    QTcpSocket *serverSide = makeLoopbackServerSide(&server, &client);
+    QVERIFY(serverSide != nullptr);
+    lanrdp::Session session(serverSide);
+
+    QElapsedTimer elapsed;
+    {
+        lanrdp::ScreenStreamer streamer;
+        streamer.setSource([](QImage *out) {
+            QThread::msleep(120);
+            *out = makeImage(16, 16);
+            return lanrdp::CaptureStatus::Ok;
+        });
+        streamer.setIntervalMs(10);
+        streamer.addTarget(&session);
+        streamer.start();
+        QTest::qWait(40);   // 让生产者进入一次 120 ms 的抓屏
+        elapsed.start();
+    }
+    QVERIFY2(elapsed.elapsed() < 3000,
+             qPrintable(QStringLiteral("析构等待生产者收尾过久：%1 ms").arg(elapsed.elapsed())));
+}
+
+void TestStreamer::stopStopsProductionAndRestartResumes()
+{
+    QTcpServer  server;
+    QTcpSocket  client;
+    QTcpSocket *serverSide = makeLoopbackServerSide(&server, &client);
+    QVERIFY(serverSide != nullptr);
+    lanrdp::Session session(serverSide);
+
+    lanrdp::ScreenStreamer streamer;
+    streamer.setSource([](QImage *out) {
+        *out = makeImage(32, 24);
+        return lanrdp::CaptureStatus::Ok;
+    });
+    streamer.setIntervalMs(10);
+    streamer.addTarget(&session);
+    streamer.start();
+    QTRY_VERIFY_WITH_TIMEOUT(streamer.framesSent() >= 1, 5000);
+
+    streamer.stop();
+    QVERIFY(!streamer.isRunning());
+    const quint64 stoppedAt = streamer.framesSent();
+    QTest::qWait(80);
+    QCOMPARE(streamer.framesSent(), stoppedAt);   // 停掉后不再产帧/送帧
+
+    streamer.start();
+    QTRY_VERIFY_WITH_TIMEOUT(streamer.framesSent() > stoppedAt, 5000);
     streamer.stop();
 }
 

@@ -28,6 +28,32 @@
 #include "protocol/Frame.h"
 #include "protocol/InputEvent.h"
 #include "protocol/ScreenControl.h"
+#include "protocol/ScreenCurtain.h"
+
+namespace {
+
+// v11：测试里的接收端也要像生产被控端那样回 FILE_RESULT，否则发送端
+// （FileSender 进入 AwaitingResult）会一直等到 10 s 超时。
+void wireResultReplies(lanrdp::FileReceiver *receiver)
+{
+    QObject::connect(receiver, &lanrdp::FileReceiver::resultReady, receiver,
+                     [](lanrdp::FileReceiver::Source from, std::uint32_t transferId, bool ok,
+                        const QString &reason) {
+                         auto *session = const_cast<lanrdp::Session *>(
+                             static_cast<const lanrdp::Session *>(from));
+                         if (!session)
+                             return;
+                         lanrdp::FileResult result;
+                         result.transferId = transferId;
+                         result.ok         = ok;
+                         result.reason     = reason;
+                         session->sendFrame(
+                             static_cast<std::uint8_t>(lanrdp::FrameType::FileResult),
+                             lanrdp::encodeFileResult(result));
+                     });
+}
+
+} // namespace
 
 // ClientConnection 的**通用行为**测试。
 //
@@ -54,6 +80,8 @@ private slots:
     void autoReconnectStopsAfterMaxAttempts();
     // 口令被拒 ≠ 网络故障：不许自动重连（否则拿错口令无限重试 + 刷爆对端退避）
     void authRejectionStopsAutoReconnect();
+    // 握手完成前被断开（旧版本对端静默断）不能报成「口令不对」
+    void handshakeDropWithoutDenyIsNotReportedAsWrongPassword();
     // 退役 socket 的迟到错误不许结算到新一轮尝试上（否则新连接永远 ready 不了）
     void errorFromRetiredSocketIsNotCurrent();
     // 连着的时候再连一次：旧 socket 的临终 disconnected 不许拆掉新连接
@@ -87,6 +115,8 @@ private slots:
     void selectScreenRequiresTokenAndReportsRejection();
     // 远端光标帧（v8）：合法帧转发为信号、坏载荷静默丢弃、断连发 cursorReset
     void cursorFramesEmitSignalsAndResetOnDisconnect();
+    // v11：SCREEN_CURTAIN 状态帧 -> curtainChanged；坏载荷忽略；拆除连接补发 false
+    void screenCurtainFrameEmitsSignalAndResetsOnTeardown();
 };
 
 // 传输 id 从随机值起步、同连接内递增。
@@ -343,6 +373,74 @@ void TestClientConnection::authRejectionStopsAutoReconnect()
     conn.disconnectNow();
 }
 
+// 握手完成前被断开 ≠ 口令不对。
+//
+// 旧版本被控端（如 v9）收到版本不符的首帧会直接断开、不发 HANDSHAKE_DENY；
+// 这一路径走的是 AuthClient 的 disconnected 分支，与「收到 DENY」同形。
+// 提示必须区分：否则用户看到「口令不正确」会去反复核对口令，真正原因是两端版本不一致。
+void TestClientConnection::handshakeDropWithoutDenyIsNotReportedAsWrongPassword()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+    bool sawDrop = false;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+        while (QTcpSocket *s = server.nextPendingConnection()) {
+            // 模拟旧版本被控端：一连上就发 v9 的 HANDSHAKE_CHALLENGE（32 B nonce）。
+            // 真实 v9 旧端正是这样：AuthServer::attach 立刻先发挑战；新客户端
+            // Session 解析到版本号不符 → 自己 disconnectFromHost → AuthClient
+            // 走 Session::disconnected 分支（不是 socket 的 RemoteHostClosed 错误分支）。
+            QByteArray bad;
+            bad.append(static_cast<char>(0x4C));
+            bad.append(static_cast<char>(0x52));
+            bad.append(static_cast<char>(9));   // 旧协议版本
+            bad.append(static_cast<char>(15));  // HandshakeChallenge
+            bad.append(static_cast<char>(32));  // payload len LE = 32
+            bad.append(QByteArray(3, '\0'));
+            bad.append(QByteArray(32, '\0'));
+            s->write(bad);
+            s->flush();
+            sawDrop = true;
+        }
+    });
+
+    lanrdp::ClientConnection conn;
+    conn.setReconnectBaseDelayMs(20);  // 若误判成网络故障，20 ms 内就会排重连
+
+    bool finished = false;
+    QString message;
+    QString status;
+    QStringList logs;
+    QObject::connect(&conn, &lanrdp::ClientConnection::handshakeFinished, &conn,
+                     [&](bool ok, const QString &msg) {
+                         if (!ok) {
+                             finished = true;
+                             message = msg;
+                         }
+                     });
+    QObject::connect(&conn, &lanrdp::ClientConnection::statusMessage, &conn,
+                     [&](const QString &text) { status = text; });
+    QObject::connect(&conn, &lanrdp::ClientConnection::logMessage, &conn,
+                     [&](const QString &line) { logs << line; });
+
+    conn.connectTo(QStringLiteral("127.0.0.1"), server.serverPort(), QStringLiteral("whatever"));
+
+    QTRY_VERIFY_WITH_TIMEOUT(finished, 3000);
+    QVERIFY(sawDrop);
+    QVERIFY2(message == QStringLiteral("disconnected"),
+             qPrintable(QStringLiteral("实际：%1；日志：%2").arg(message, logs.join(QStringLiteral(" | ")))));
+    QVERIFY2(status.contains(QStringLiteral("版本")),
+             qPrintable(QStringLiteral("握手前断开应提示版本可能不一致，实际：") + status));
+    QVERIFY2(!status.contains(QStringLiteral("口令")),
+             qPrintable(QStringLiteral("未收到 DENY 不该报口令错误，实际：") + status));
+
+    QElapsedTimer t;
+    t.start();
+    while (t.elapsed() < 150)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+    QVERIFY2(!conn.reconnectPending(), "握手前断开不应自动重连");
+}
+
 // 退役 socket 的迟到错误不能被当成「当前连接」的错误。
 //
 // 病灶：错误分支读的是 session_->socket()，且会把 handshakeReported_ 置位。
@@ -434,6 +532,7 @@ void TestClientConnection::sendFilesQueuesOneFileAtATime()
 
     // 接收侧用真的 FileReceiver（生产拓扑：一个实例、按来源分别记账）
     auto receiver = std::make_unique<lanrdp::FileReceiver>(recvDir.path());
+    wireResultReplies(receiver.get());
     QStringList landed;
     QObject::connect(receiver.get(), &lanrdp::FileReceiver::finished, receiver.get(),
                      [&landed](bool ok, const QString &path, const QString &) {
@@ -504,6 +603,7 @@ void TestClientConnection::failedFileAbandonsTheRestOfTheBatch()
     QVERIFY(recvDir.isValid());
 
     auto receiver = std::make_unique<lanrdp::FileReceiver>(recvDir.path());
+    wireResultReplies(receiver.get());
     QStringList landed;
     QObject::connect(receiver.get(), &lanrdp::FileReceiver::finished, receiver.get(),
                      [&landed](bool ok, const QString &path, const QString &) {
@@ -587,6 +687,7 @@ void TestClientConnection::sendClipboardFilesSendsManifestThenFiles()
     QVERIFY(recvDir.isValid());
 
     auto receiver = std::make_unique<lanrdp::FileReceiver>(recvDir.path());
+    wireResultReplies(receiver.get());
     QStringList landed;
     QObject::connect(receiver.get(), &lanrdp::FileReceiver::finished, receiver.get(),
                      [&landed](bool ok, const QString &path, const QString &) {
@@ -672,6 +773,7 @@ void TestClientConnection::emptyFilesAreSkippedWithoutAbandoningTheBatch()
     QVERIFY(recvDir.isValid());
 
     auto receiver = std::make_unique<lanrdp::FileReceiver>(recvDir.path());
+    wireResultReplies(receiver.get());
     QStringList landed;
     QObject::connect(receiver.get(), &lanrdp::FileReceiver::finished, receiver.get(),
                      [&landed](bool ok, const QString &path, const QString &) {
@@ -758,6 +860,7 @@ void TestClientConnection::clipboardBatchSkipsEmptyFilesAndKeepsManifestInSync()
     QVERIFY(recvDir.isValid());
 
     auto receiver = std::make_unique<lanrdp::FileReceiver>(recvDir.path());
+    wireResultReplies(receiver.get());
     QStringList landed;
     QObject::connect(receiver.get(), &lanrdp::FileReceiver::finished, receiver.get(),
                      [&landed](bool ok, const QString &path, const QString &) {
@@ -929,6 +1032,7 @@ void TestClientConnection::fileChannelOpensAutomaticallyAndCarriesFiles()
     QTemporaryDir recvDir;
     QVERIFY(recvDir.isValid());
     auto receiver = std::make_unique<lanrdp::FileReceiver>(recvDir.path());
+    wireResultReplies(receiver.get());
     QStringList landed;
     QObject::connect(receiver.get(), &lanrdp::FileReceiver::finished, receiver.get(),
                      [&landed](bool ok, const QString &path, const QString &) {
@@ -1002,6 +1106,7 @@ void TestClientConnection::fileChannelDisconnectKeepsControlAndReconnects()
     QTemporaryDir recvDir;
     QVERIFY(recvDir.isValid());
     auto receiver = std::make_unique<lanrdp::FileReceiver>(recvDir.path());
+    wireResultReplies(receiver.get());
     QStringList landed;
     QObject::connect(receiver.get(), &lanrdp::FileReceiver::finished, receiver.get(),
                      [&landed](bool ok, const QString &path, const QString &) {
@@ -1588,6 +1693,68 @@ void TestClientConnection::cursorFramesEmitSignalsAndResetOnDisconnect()
     // 断连：这一格的光标叠层收起
     conn.disconnectNow();
     QTRY_VERIFY_WITH_TIMEOUT(resetSpy.count() >= 1, 2000);
+}
+
+// v11：对端隐私遮挡状态帧。
+//   · 收到 [1] → curtainChanged(true)，重复发 [1] 不重播（幂等）；
+//   · 坏载荷静默丢弃，不影响连接；
+//   · 拆除连接时若仍处于遮挡，补发一次 curtainChanged(false)（上层才会撤掉黑遮罩）。
+void TestClientConnection::screenCurtainFrameEmitsSignalAndResetsOnTeardown()
+{
+    lanrdp::HostServer host(QStringLiteral("secret"));
+    lanrdp::AuthBackoff::Config cfg;
+    cfg.baseDelayMs = 0;
+    cfg.maxDelayMs  = 0;
+    host.setBackoffConfig(cfg);
+    QVERIFY(host.listen(0, QHostAddress::LocalHost));
+
+    lanrdp::Session *peer = nullptr;
+    QObject::connect(&host, &lanrdp::HostServer::clientAuthenticated, &host,
+                     [&peer](lanrdp::Session *session) { peer = session; });
+
+    lanrdp::ClientConnection conn;
+    QSignalSpy curtainSpy(&conn, &lanrdp::ClientConnection::curtainChanged);
+    QVERIFY(curtainSpy.isValid());
+
+    conn.connectTo(QStringLiteral("127.0.0.1"), host.port(), QStringLiteral("secret"));
+    QTRY_VERIFY(conn.ready());
+    QTRY_VERIFY(peer != nullptr);
+
+    peer->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::ScreenCurtain),
+                    lanrdp::encodeScreenCurtain(true));
+    QTRY_COMPARE_WITH_TIMEOUT(curtainSpy.count(), 1, 2000);
+    QCOMPARE(curtainSpy.at(0).at(0).toBool(), true);
+
+    // 重复发同一状态：幂等（不重复触发上层重绘）
+    peer->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::ScreenCurtain),
+                    lanrdp::encodeScreenCurtain(true));
+    QTest::qWait(100);
+    QCOMPARE(curtainSpy.count(), 1);
+
+    // 坏载荷静默丢弃，连接不受影响
+    peer->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::ScreenCurtain),
+                    QByteArray(2, char(1)));
+    peer->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::ScreenCurtain),
+                    QByteArray(1, char(2)));
+    QTest::qWait(100);
+    QCOMPARE(curtainSpy.count(), 1);
+    QVERIFY(conn.ready());
+
+    // 正常解除
+    peer->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::ScreenCurtain),
+                    lanrdp::encodeScreenCurtain(false));
+    QTRY_COMPARE_WITH_TIMEOUT(curtainSpy.count(), 2, 2000);
+    QCOMPARE(curtainSpy.at(1).at(0).toBool(), false);
+
+    // 再次遮挡后直接断连：拆除时必须补发 false
+    peer->sendFrame(static_cast<std::uint8_t>(lanrdp::FrameType::ScreenCurtain),
+                    lanrdp::encodeScreenCurtain(true));
+    QTRY_COMPARE_WITH_TIMEOUT(curtainSpy.count(), 3, 2000);
+    QCOMPARE(curtainSpy.at(2).at(0).toBool(), true);
+
+    conn.disconnectNow();
+    QTRY_VERIFY_WITH_TIMEOUT(curtainSpy.count() >= 4, 2000);
+    QCOMPARE(curtainSpy.last().at(0).toBool(), false);
 }
 
 QTEST_GUILESS_MAIN(TestClientConnection)

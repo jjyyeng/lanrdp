@@ -38,6 +38,9 @@ struct CliOptions
     quint16 sendNy         = 0;
     quint16 localNx        = 0;
     quint16 localNy        = 0;
+    // --send-input 的重复间隔（毫秒）：0 = 只发一次后按 --send-wait 退出（原行为）。
+    // >0 时每 interval 发一次鼠标移动，持续到 --send-wait 结束再退出（压测输入用）。
+    int     sendInputIntervalMs = 0;
 
     QString password;
     QString peerHost;

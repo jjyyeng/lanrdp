@@ -30,6 +30,8 @@ private slots:
     void midTransferDisconnectLeavesNoPartialFile();
     // F-8 取消：发送端 cancel ⇒ 接收端靠 FILE_CANCEL 立刻清理，不等 30 s 超时
     void cancelMidTransferCleansReceiverImmediately();
+    // v11：接收端拒收（超限）→ FILE_RESULT(false, 原因) 回到发送端
+    void receiverRejectionIsReportedBackToSender();
 };
 
 namespace {
@@ -81,6 +83,7 @@ struct Pair
     std::unique_ptr<lanrdp::Session>      receiverSide;
     std::unique_ptr<lanrdp::FileReceiver> receiver;
     QTcpSocket                           *clientSocket = nullptr;   // 断链用例用
+    lanrdp::FileSender                   *sender       = nullptr;   // 回执路由用（构造后赋值）
     Result                                result;
 };
 
@@ -128,6 +131,36 @@ bool setup(Pair *pair, const QString &downloadDir)
                          pair->result.message = message;
                      });
 
+    // v11：接收端每个终态回一帧 FILE_RESULT（从「来源」那条连接发回去）。
+    // 用来源 Session 而不是固定 receiverSide —— 并发用例里两条连接共用一个接收器。
+    QObject::connect(pair->receiver.get(), &lanrdp::FileReceiver::resultReady,
+                     pair->receiver.get(),
+                     [](lanrdp::FileReceiver::Source from, std::uint32_t transferId, bool ok,
+                        const QString &reason) {
+                         auto *session = const_cast<lanrdp::Session *>(
+                             static_cast<const lanrdp::Session *>(from));
+                         if (!session)
+                             return;
+                         lanrdp::FileResult result;
+                         result.transferId = transferId;
+                         result.ok         = ok;
+                         result.reason     = reason;
+                         session->sendFrame(static_cast<quint8>(lanrdp::FrameType::FileResult),
+                                            lanrdp::encodeFileResult(result));
+                     });
+
+    // v11：发送侧把收到的 FILE_RESULT 喂给 FileSender（生产里由 ClientConnection 路由）。
+    QObject::connect(pair->senderSide.get(), &lanrdp::Session::frameReceived,
+                     pair->senderSide.get(),
+                     [pair](const lanrdp::Frame &frame) {
+                         if (frame.type
+                             != static_cast<quint8>(lanrdp::FrameType::FileResult))
+                             return;
+                         const auto result = lanrdp::decodeFileResult(frame.payload);
+                         if (result.has_value() && pair->sender)
+                             pair->sender->onResult(*result);
+                     });
+
     return true;
 }
 
@@ -162,10 +195,24 @@ void TestFileTransferE2E::transfersFileAcrossMultipleChunks()
     QVERIFY(setup(&pair, recvDir.path()));
 
     lanrdp::FileSender sender(pair.senderSide.get());
+    pair.sender = &sender;
+    Result senderResult;
+    QObject::connect(&sender, &lanrdp::FileSender::finished, &sender,
+                     [&senderResult](bool ok, const QString &p, const QString &message) {
+                         senderResult.count += 1;
+                         senderResult.ok      = ok;
+                         senderResult.path    = p;
+                         senderResult.message = message;
+                     });
     QVERIFY(sender.start(path, 1));
 
     QTRY_COMPARE_WITH_TIMEOUT(pair.result.count, 1, 10000);
     QVERIFY2(pair.result.ok, qPrintable(pair.result.message));
+
+    // v11：对端校验落盘后才回 FILE_RESULT，发送端这时才能报成功
+    QTRY_COMPARE_WITH_TIMEOUT(senderResult.count, 1, 10000);
+    QVERIFY2(senderResult.ok, qPrintable(senderResult.message));
+    QCOMPARE(senderResult.message, QStringLiteral("对方已接收并校验通过"));
 
     verifyDelivered(pair.result.path, QStringLiteral("photo.bin"), content);
 
@@ -190,6 +237,7 @@ void TestFileTransferE2E::transfersLargeFileWithBackpressure()
     QVERIFY(setup(&pair, recvDir.path()));
 
     lanrdp::FileSender sender(pair.senderSide.get());
+    pair.sender = &sender;
     QVERIFY(sender.start(path, 5));
 
     QTRY_COMPARE_WITH_TIMEOUT(pair.result.count, 1, 30000);
@@ -214,6 +262,7 @@ void TestFileTransferE2E::transfersTwoFilesBackToBack()
     QVERIFY(setup(&pair, recvDir.path()));
 
     lanrdp::FileSender sender(pair.senderSide.get());
+    pair.sender = &sender;
 
     QVERIFY(sender.start(pathA, 31));
     QTRY_COMPARE_WITH_TIMEOUT(pair.result.count, 1, 10000);
@@ -274,6 +323,18 @@ void TestFileTransferE2E::twoConnectionsTransferConcurrently()
     // 两路都开跑（间隔极小，保证重叠）
     lanrdp::FileSender senderA(pairA.senderSide.get());
     lanrdp::FileSender senderB(pairB.senderSide.get());
+    pairA.sender = &senderA;
+    pairB.sender = &senderB;
+    QObject::connect(pairB.senderSide.get(), &lanrdp::Session::frameReceived,
+                     pairB.senderSide.get(),
+                     [&pairB](const lanrdp::Frame &frame) {
+                         if (frame.type
+                             != static_cast<quint8>(lanrdp::FrameType::FileResult))
+                             return;
+                         const auto result = lanrdp::decodeFileResult(frame.payload);
+                         if (result.has_value() && pairB.sender)
+                             pairB.sender->onResult(*result);
+                     });
 
     // 收集每次 finished 的成败（共该有 2 次）
     QVector<bool> outcomes;
@@ -333,6 +394,7 @@ void TestFileTransferE2E::midTransferDisconnectLeavesNoPartialFile()
     QVERIFY(pair.clientSocket != nullptr);
 
     lanrdp::FileSender sender(pair.senderSide.get());
+    pair.sender = &sender;
     QVERIFY(sender.start(path, 7));
 
     // 等到确实开始落盘（磁盘上出现半截文件）再掐链路
@@ -365,6 +427,7 @@ void TestFileTransferE2E::cancelMidTransferCleansReceiverImmediately()
     QVERIFY(setup(&pair, recvDir.path()));
 
     lanrdp::FileSender sender(pair.senderSide.get());
+    pair.sender = &sender;
     Result             senderResult;
     QObject::connect(&sender, &lanrdp::FileSender::finished, &sender,
                      [&senderResult](bool ok, const QString &p, const QString &message) {
@@ -393,6 +456,48 @@ void TestFileTransferE2E::cancelMidTransferCleansReceiverImmediately()
     // 半截文件已删
     QTRY_COMPARE_WITH_TIMEOUT(recv.entryList(QDir::Files).size(), 0, 5000);
     QVERIFY2(recv.entryList(QDir::Files).isEmpty(), "取消后半截文件必须清理干净");
+}
+
+void TestFileTransferE2E::receiverRejectionIsReportedBackToSender()
+{
+    QTemporaryDir sendDir;
+    QTemporaryDir recvDir;
+    QVERIFY(sendDir.isValid() && recvDir.isValid());
+
+    const QByteArray content = makeContent(4096);
+    const QString    path    = writeTempFile(sendDir, QStringLiteral("too-big.bin"), content);
+    QVERIFY(!path.isEmpty());
+
+    Pair pair;
+    QVERIFY(setup(&pair, recvDir.path()));
+    pair.receiver->setMaxFileSize(100);   // 在 HEADER 处就拒收
+
+    lanrdp::FileSender sender(pair.senderSide.get());
+    pair.sender = &sender;
+    Result senderResult;
+    QObject::connect(&sender, &lanrdp::FileSender::finished, &sender,
+                     [&senderResult](bool ok, const QString &p, const QString &message) {
+                         senderResult.count += 1;
+                         senderResult.ok      = ok;
+                         senderResult.path    = p;
+                         senderResult.message = message;
+                     });
+
+    QVERIFY(sender.start(path, 12));
+
+    // 接收端报失败，发送端必须拿到带原因的回执失败
+    QTRY_COMPARE_WITH_TIMEOUT(pair.result.count, 1, 10000);
+    QVERIFY(!pair.result.ok);
+    QTRY_COMPARE_WITH_TIMEOUT(senderResult.count, 1, 10000);
+    QVERIFY2(!senderResult.ok, "对端拒收后发送端不能报成功");
+    QVERIFY2(senderResult.message.contains(QStringLiteral("对方接收失败：")),
+             qPrintable(senderResult.message));
+    QVERIFY2(senderResult.message.contains(QStringLiteral("超过接收上限")),
+             qPrintable(senderResult.message));
+
+    // 拒收不能留下任何文件
+    const QDir dir(recvDir.path());
+    QCOMPARE(dir.entryList(QDir::Files).size(), 0);
 }
 
 QTEST_GUILESS_MAIN(TestFileTransferE2E)

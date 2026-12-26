@@ -3,6 +3,7 @@
 #include "net/FileSender.h"
 #include "net/Session.h"
 #include "protocol/Clipboard.h"
+#include "protocol/FileTransfer.h"
 #include "protocol/Frame.h"
 
 #include <QFileInfo>
@@ -155,6 +156,12 @@ bool FileSendQueue::enqueueClipboardBatch(const QStringList &paths)
 bool FileSendQueue::busy() const
 {
     return sender_ && sender_->busy();
+}
+
+void FileSendQueue::onResult(const FileResult &result)
+{
+    if (sender_)
+        sender_->onResult(result);
 }
 
 void FileSendQueue::abort()

@@ -24,6 +24,8 @@ private slots:
     void verifyRequestMatchesAndRejects();
     void loopbackHandshakeAcceptsCorrectPassword();
     void loopbackHandshakeRejectsWrongPassword();
+    // 失败原因必须区分「收到 DENY」与「握手完成前被断开」（旧版本对端静默断）
+    void failedReasonDistinguishesDenyFromDrop();
 
     // 挑战-响应：nonce 新鲜度 / HMAC 构造 / 重放必须失败
     void challengeNonceIsFreshPerConnection();
@@ -147,6 +149,68 @@ void TestAuth::loopbackHandshakeRejectsWrongPassword()
 
     QTRY_VERIFY_WITH_TIMEOUT(clientFailed, 3000);
     QTRY_VERIFY_WITH_TIMEOUT(serverDenied, 3000);
+}
+
+// 失败原因：DENY 与「握手完成前被断开」不能混为一谈。
+// 旧版本被控端收到版本不符的 HANDSHAKE_REQ 时第一帧就判 Invalid 并静默断开，
+// 客户端若把这种断开也报成「口令不对」，用户会去查口令而不是更新两端版本。
+void TestAuth::failedReasonDistinguishesDenyFromDrop()
+{
+    // 1) 对方明确回 HANDSHAKE_DENY → Denied
+    {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        QTcpSocket *clientSock = new QTcpSocket();
+        clientSock->connectToHost(QHostAddress::LocalHost, server.serverPort());
+        QVERIFY(clientSock->waitForConnected(3000));
+        QVERIFY(server.waitForNewConnection(3000));
+        QTcpSocket *serverSock = server.nextPendingConnection();
+        QVERIFY(serverSock != nullptr);
+
+        auto *serverSession = new lanrdp::Session(serverSock);
+        auto *clientSession = new lanrdp::Session(clientSock);
+        lanrdp::AuthServer authServer(QStringLiteral("right-password"));
+        authServer.attach(serverSession);
+
+        lanrdp::AuthClient authClient(clientSession, QStringLiteral("wrong-password"));
+        bool got = false;
+        lanrdp::AuthClient::FailReason reason = lanrdp::AuthClient::FailReason::Disconnected;
+        QObject::connect(&authClient, &lanrdp::AuthClient::failed,
+                         [&](lanrdp::AuthClient::FailReason r) { got = true; reason = r; });
+        authClient.start();
+
+        QTRY_VERIFY_WITH_TIMEOUT(got, 3000);
+        QCOMPARE(reason, lanrdp::AuthClient::FailReason::Denied);
+    }
+
+    // 2) 对端不回 DENY、握手完成前直接断开 → Disconnected
+    {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        QTcpSocket *clientSock = new QTcpSocket();
+        clientSock->connectToHost(QHostAddress::LocalHost, server.serverPort());
+        QVERIFY(clientSock->waitForConnected(3000));
+        QVERIFY(server.waitForNewConnection(3000));
+        QTcpSocket *serverSock = server.nextPendingConnection();
+        QVERIFY(serverSock != nullptr);
+
+        auto *clientSession = new lanrdp::Session(clientSock);
+        lanrdp::AuthClient authClient(clientSession, QStringLiteral("whatever"));
+        bool got = false;
+        lanrdp::AuthClient::FailReason reason = lanrdp::AuthClient::FailReason::Denied;
+        QObject::connect(&authClient, &lanrdp::AuthClient::failed,
+                         [&](lanrdp::AuthClient::FailReason r) { got = true; reason = r; });
+
+        authClient.start();
+        // 旧版本对端的行为：收到不认识的帧就静默断开，不发 HANDSHAKE_DENY
+        serverSock->abort();
+        delete serverSock;
+
+        QTRY_VERIFY_WITH_TIMEOUT(got, 3000);
+        QCOMPARE(reason, lanrdp::AuthClient::FailReason::Disconnected);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -6,11 +6,13 @@
 #include <QWidget>
 
 class QContextMenuEvent;
+class QEnterEvent;
 class QHBoxLayout;
 class QKeyEvent;
 class QLabel;
 class QMouseEvent;
 class QPaintEvent;
+class QTimer;
 class QToolButton;
 class QWheelEvent;
 
@@ -27,9 +29,10 @@ namespace lanrdp {
 // 连"未持令牌"这条路径都会顺手发一帧令牌申请。
 // ⇒ 唯一的干净办法：让本地手势落在**事件根本到不了画面控件**的地方。
 //
-// 本类刻意很薄：条高固定、贴顶满宽、跟随父控件尺寸；内容（标题 / 按钮 / 菜单）
-// 全部由调用方通过 title() / actionLayout() / setMenu() 填入 —— 因为「被控端」与
-// 「控制端」的条内容不同，还会**每条连接一份**。
+// 本类刻意很薄：条高固定、纵向贴顶、横向跟随画面矩形（letterbox 黑边里对齐画面，
+// 不是整格满宽）；内容（标题 / 按钮 / 菜单）全部由调用方通过 title() /
+// actionLayout() / setMenu() 填入 —— 因为「被控端」与「控制端」的条内容不同，
+// 还会**每条连接一份**。
 class ScreenOverlayBar : public QWidget
 {
     Q_OBJECT
@@ -41,9 +44,29 @@ public:
     // 本机 4K@150% 实测：物理 = 逻辑 × 1.5 + 17（dock 边框），条同理。
     static int barHeight();
 
-    // 纯函数：给定父控件尺寸，算出本条应当占据的矩形（贴顶、满宽）。
-    // 抽成静态纯函数是为了把「贴顶满宽」这条约束钉在单测里，不必起真窗口。
-    static QRect geometryFor(const QSize &parentSize);
+    // 自动隐藏热区高（逻辑像素）：条隐藏时，鼠标**无按键**进入画面顶部这一带
+    // （横向与条的目标矩形对齐）悬停约 250 ms 才唤出条；离开约 1 s 后收起。
+    static int hotZoneHeight();
+
+    // 显示策略，由 MainWindow 统一按全局开关 / 连接状态 / 格数下发（三者一起设，
+    // 避免分开设置出现「先显后隐」的闪烁）：
+    // · hiddenBySettings = 【设置… → 隐藏悬浮操作条】（彻底隐藏，热区也不唤出）
+    // · alwaysVisible    = 【视图 → 悬浮操作条常显】勾选
+    // · autoHideAllowed  = 单格且连接活着（多格 / 空态 / 断线一律常显）
+    // 自动隐藏生效还需父控件已有画面；生效后实际显隐由本类按鼠标位置 / 菜单 / 延时决定。
+    void setDisplayPolicy(bool hiddenBySettings, bool alwaysVisible, bool autoHideAllowed);
+
+    // 纯函数：给定父控件尺寸、画面矩形与条内容最小宽，算出本条应当占据的矩形。
+    // · 横向跟随画面矩形：x = 画面.left、宽 = 画面宽；画面比内容还窄时按
+    //   minContentWidth 外扩并居中于画面（不超出父控件）。
+    // · 纵向贴顶：上黑边 ≥ 条高 ⇒ y=0（整个落在黑边里，不压画面）；否则
+    //   y=画面.top（仍会压住画面顶部，与旧行为一致）。
+    // · 无画面（pictureRect 为空）退回贴顶满宽 —— 空格 / 未连接时条仍是这一格
+    //   唯一操作面，不能因为还没画面就缩成一条线。
+    // 抽成静态纯函数是为了把定位规则钉在单测里，不必起真窗口。
+    static QRect geometryFor(const QSize &parentSize,
+                             const QRect &pictureRect = QRect(),
+                             int minimumWidth = 0);
 
     void    setTitle(const QString &text);
     QString title() const;
@@ -86,10 +109,12 @@ signals:
     void doubleClicked();
 
 protected:
-    bool eventFilter(QObject *watched, QEvent *event) override;  // 跟随父控件尺寸
+    bool eventFilter(QObject *watched, QEvent *event) override;  // 跟随父控件尺寸 / 最小宽变化 / 热区鼠标
     // 只为把右键盘事件吃掉（否则会冒泡给画面控件 = 在远端弹菜单），不弹任何菜单。
     void contextMenuEvent(QContextMenuEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
+    void enterEvent(QEnterEvent *event) override;
+    void leaveEvent(QEvent *event) override;
 
     // ⚠️ 下面这一组**必须显式吞掉**（`event->accept()`），不是可有可无的样板：
     // Qt 里**未处理（ignore）的鼠标事件会向上冒泡给父控件**，而条的父控件正是
@@ -109,11 +134,31 @@ protected:
 
 private:
     void relayout();
+    // 按当前策略 / 画面 / 鼠标格态算出是否该显示；唯一改本类显隐的地方。
+    void syncVisibility();
+    // 自动隐藏此刻是否生效（策略允许 + 父控件已有画面；断线保留的最后一帧由
+    // MainWindow 通过 autoHideAllowed=false 排除 —— 本类看不到连接状态）。
+    bool autoHideActive() const;
+    bool popupOrModalActive() const;
+    bool cursorOnBar() const;
+    QRect hotZoneRect() const;
 
     QLabel      *title_      = nullptr;
     QHBoxLayout *actions_    = nullptr;
     bool         selected_   = false;
     Status       status_     = Status::Idle;
+
+    bool hiddenBySettings_ = false;
+    bool alwaysVisible_    = false;
+    bool autoHideAllowed_  = false;
+    bool autoHideWasActive_ = false;
+    bool revealed_          = false;  // 热区悬停已唤出（收起定时器到点才清）
+    bool hotZoneHovered_    = false;  // 最近一次父控件鼠标事件：在热区且无按键
+    bool popupForceShown_   = false;  // 上一次巡检时菜单 / 模态对话框是否开着
+
+    QTimer *revealTimer_ = nullptr;   // 热区悬停延时
+    QTimer *hideTimer_   = nullptr;   // 离开后收起延时
+    QTimer *guardTimer_  = nullptr;   // 菜单 / 对话框开关巡检
 };
 
 } // namespace lanrdp

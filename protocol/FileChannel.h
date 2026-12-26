@@ -39,7 +39,7 @@ std::optional<HandshakeHello> decodeHandshakeHello(const QByteArray &payload);
 // 票据长度不是 kFileChannelTicketSize 时返回空 QByteArray（调用方应拒发）。
 QByteArray encodeFileChannelHello(const QByteArray &ticket);
 
-// 是否是「必须走文件通道」的帧类型：CLIPBOARD_FILES 与 FILE_HEADER/CHUNK/END/CANCEL。
+// 是否是「必须走文件通道」的帧类型：CLIPBOARD_FILES 与 FILE_HEADER/CHUNK/END/CANCEL/RESULT。
 // 控制通道收到这些帧一律忽略；文件通道收到其余帧一律忽略（角色隔离）。
 bool isFileRelatedFrame(std::uint8_t type);
 

@@ -9,6 +9,7 @@
 #include <QVector>
 
 #include <memory>
+#include <functional>
 
 #include "net/FileSender.h"
 #include "net/Session.h"
@@ -32,6 +33,15 @@ private slots:
     // F-8：限速真的按速率节流；取消时发 FILE_CANCEL 且不发 FILE_END
     void rateLimitPacesTransfer();
     void cancelSendsFileCancelFrame();
+
+    // v11：FILE_RESULT 回执状态机
+    void waitsForResultBeforeFinishing();
+    void resultFailureCarriesPeerReason();
+    void resultTimeoutFails();
+    void ignoresMismatchedResult();
+    void earlyFailureDuringSendingStopsTransfer();
+    void cancelWhileAwaitingResultSendsNoCancelFrame();
+    void disconnectWhileAwaitingResultFails();
 };
 
 namespace {
@@ -59,13 +69,19 @@ QString writeTempFile(const QTemporaryDir &dir, const QString &name, const QByte
     return path;
 }
 
-// loopback 上的一对 Session：指定哪一侧当发送方，另一侧收集帧
+// loopback 上的一对 Session：指定哪一侧当发送方，另一侧收集帧。
+// 默认扮演「正常接收端」：收到 FILE_END 就回一条成功的 FILE_RESULT。
 struct Wire
 {
     QTcpServer                      server;
     std::unique_ptr<lanrdp::Session> senderSide;
     std::unique_ptr<lanrdp::Session> peerSide;
     QVector<lanrdp::Frame>           frames;
+
+    bool    autoAck       = true;
+    bool    autoAckOk     = true;
+    QString autoAckReason;
+    std::function<void(const lanrdp::FileResult &)> resultSink;
 };
 
 bool setupWire(Wire *wire)
@@ -90,7 +106,32 @@ bool setupWire(Wire *wire)
 
     QObject::connect(wire->peerSide.get(), &lanrdp::Session::frameReceived,
                      wire->peerSide.get(),
-                     [wire](const lanrdp::Frame &frame) { wire->frames.append(frame); });
+                     [wire](const lanrdp::Frame &frame) {
+                         wire->frames.append(frame);
+                         if (!wire->autoAck
+                             || frame.type != static_cast<quint8>(lanrdp::FrameType::FileEnd))
+                             return;
+                         const auto end = lanrdp::decodeFileEnd(frame.payload);
+                         if (!end.has_value())
+                             return;
+                         lanrdp::FileResult result;
+                         result.transferId = end->transferId;
+                         result.ok         = wire->autoAckOk;
+                         result.reason     = wire->autoAckReason;
+                         wire->peerSide->sendFrame(
+                             static_cast<quint8>(lanrdp::FrameType::FileResult),
+                             lanrdp::encodeFileResult(result));
+                     });
+
+    QObject::connect(wire->senderSide.get(), &lanrdp::Session::frameReceived,
+                     wire->senderSide.get(),
+                     [wire](const lanrdp::Frame &frame) {
+                         if (frame.type != static_cast<quint8>(lanrdp::FrameType::FileResult))
+                             return;
+                         const auto result = lanrdp::decodeFileResult(frame.payload);
+                         if (result.has_value() && wire->resultSink)
+                             wire->resultSink(*result);
+                     });
     return true;
 }
 
@@ -111,6 +152,16 @@ void watch(lanrdp::FileSender *sender, RunResult *result)
                          result->path    = path;
                          result->message = message;
                      });
+}
+
+void sendResult(lanrdp::Session *peer, quint32 transferId, bool ok, const QString &reason = {})
+{
+    lanrdp::FileResult result;
+    result.transferId = transferId;
+    result.ok         = ok;
+    result.reason     = reason;
+    peer->sendFrame(static_cast<quint8>(lanrdp::FrameType::FileResult),
+                    lanrdp::encodeFileResult(result));
 }
 
 } // namespace
@@ -157,6 +208,7 @@ void TestFileSender::streamsFileInOrderedChunks()
     QVERIFY(setupWire(&wire));
 
     lanrdp::FileSender sender(wire.senderSide.get());
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
     RunResult          result;
     watch(&sender, &result);
 
@@ -221,6 +273,7 @@ void TestFileSender::sendsTwoTransfersInSequence()
     QVERIFY(setupWire(&wire));
 
     lanrdp::FileSender sender(wire.senderSide.get());
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
     RunResult          result;
     watch(&sender, &result);
 
@@ -264,6 +317,7 @@ void TestFileSender::abortMarksTransferFailed()
     QVERIFY(setupWire(&wire));
 
     lanrdp::FileSender sender(wire.senderSide.get());
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
     RunResult          result;
     watch(&sender, &result);
 
@@ -295,6 +349,7 @@ void TestFileSender::reportsTruncatedFileMidTransfer()
     QVERIFY(setupWire(&wire));
 
     lanrdp::FileSender sender(wire.senderSide.get());
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
     RunResult          result;
     watch(&sender, &result);
 
@@ -329,6 +384,7 @@ void TestFileSender::rateLimitPacesTransfer()
     QVERIFY(setupWire(&wire));
 
     lanrdp::FileSender sender(wire.senderSide.get());
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
     sender.setRateLimitBytesPerSecond(512 * 1024);
     QCOMPARE(sender.rateLimitBytesPerSecond(), quint64(512 * 1024));
 
@@ -367,6 +423,7 @@ void TestFileSender::cancelSendsFileCancelFrame()
     QVERIFY(setupWire(&wire));
 
     lanrdp::FileSender sender(wire.senderSide.get());
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
     RunResult          result;
     watch(&sender, &result);
 
@@ -393,6 +450,252 @@ void TestFileSender::cancelSendsFileCancelFrame()
         QVERIFY2(frame.type != static_cast<quint8>(lanrdp::FrameType::FileEnd),
                  "取消后不该再发 FILE_END");
     }
+}
+
+// v11：FILE_END 发完只代表「数据都排进缓冲了」，必须等对端 FILE_RESULT 才算完成。
+void TestFileSender::waitsForResultBeforeFinishing()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeTempFile(dir, QStringLiteral("wait.bin"), makeContent(4096));
+    QVERIFY(!path.isEmpty());
+
+    Wire wire;
+    QVERIFY(setupWire(&wire));
+    wire.autoAck = false;
+
+    lanrdp::FileSender sender(wire.senderSide.get());
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
+    RunResult result;
+    watch(&sender, &result);
+
+    QVERIFY(sender.start(path, 91));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !wire.frames.isEmpty()
+            && wire.frames.last().type == static_cast<quint8>(lanrdp::FrameType::FileEnd),
+        5000);
+
+    // 对端还没回执：不能提前报完成
+    QTest::qWait(100);
+    QCOMPARE(result.count, 0);
+    QVERIFY(sender.busy());
+
+    sendResult(wire.peerSide.get(), 91, true);
+    QTRY_COMPARE_WITH_TIMEOUT(result.count, 1, 5000);
+    QVERIFY2(result.ok, qPrintable(result.message));
+    QCOMPARE(result.message, QStringLiteral("对方已接收并校验通过"));
+    QCOMPARE(result.path, path);
+    QVERIFY(!sender.busy());
+}
+
+// 对端失败回执必须把原因带到发送端（真机：无法写入接收目录：拒绝访问）。
+void TestFileSender::resultFailureCarriesPeerReason()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeTempFile(dir, QStringLiteral("fail.bin"), makeContent(2048));
+    QVERIFY(!path.isEmpty());
+
+    Wire wire;
+    QVERIFY(setupWire(&wire));
+    wire.autoAck = false;
+
+    lanrdp::FileSender sender(wire.senderSide.get());
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
+    RunResult result;
+    watch(&sender, &result);
+
+    QVERIFY(sender.start(path, 92));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !wire.frames.isEmpty()
+            && wire.frames.last().type == static_cast<quint8>(lanrdp::FrameType::FileEnd),
+        5000);
+
+    sendResult(wire.peerSide.get(), 92, false, QStringLiteral("无法写入接收目录：拒绝访问"));
+    QTRY_COMPARE_WITH_TIMEOUT(result.count, 1, 5000);
+    QVERIFY(!result.ok);
+    QCOMPARE(result.message,
+             QStringLiteral("对方接收失败：无法写入接收目录：拒绝访问"));
+    QVERIFY(!sender.busy());
+}
+
+// 对端一直不回执：超时失败，不能把发送端永远挂在 AwaitingResult。
+void TestFileSender::resultTimeoutFails()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeTempFile(dir, QStringLiteral("timeout.bin"), makeContent(1024));
+    QVERIFY(!path.isEmpty());
+
+    Wire wire;
+    QVERIFY(setupWire(&wire));
+    wire.autoAck = false;
+
+    lanrdp::FileSender sender(wire.senderSide.get());
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
+    sender.setResultTimeoutMs(150);
+    QCOMPARE(sender.resultTimeoutMs(), 150);
+    RunResult result;
+    watch(&sender, &result);
+
+    QVERIFY(sender.start(path, 93));
+    QTRY_COMPARE_WITH_TIMEOUT(result.count, 1, 3000);
+    QVERIFY(!result.ok);
+    QCOMPARE(result.message, QStringLiteral("等待对方确认超时"));
+    QVERIFY(!sender.busy());
+}
+
+// 对端在 HEADER 阶段就拒收（目录不可写 / 超限）：发送端可能还在 Sending，
+// 必须立刻停发报失败，而不是把剩余块倒完再干等回执超时。
+void TestFileSender::earlyFailureDuringSendingStopsTransfer()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray content = makeContent(6 * 1024 * 1024 + 55);
+    const QString    path    = writeTempFile(dir, QStringLiteral("early.bin"), content);
+    QVERIFY(!path.isEmpty());
+
+    Wire wire;
+    QVERIFY(setupWire(&wire));
+    wire.autoAck = false;
+
+    lanrdp::FileSender sender(wire.senderSide.get());
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
+    RunResult result;
+    watch(&sender, &result);
+
+    // 对端一看到 HEADER 就拒收
+    QObject::connect(wire.peerSide.get(), &lanrdp::Session::frameReceived,
+                     wire.peerSide.get(),
+                     [&wire](const lanrdp::Frame &frame) {
+                         if (frame.type != static_cast<quint8>(lanrdp::FrameType::FileHeader))
+                             return;
+                         const auto header = lanrdp::decodeFileHeader(frame.payload);
+                         if (header.has_value())
+                             sendResult(wire.peerSide.get(), header->transferId, false,
+                                        QStringLiteral("无法写入接收目录：拒绝访问"));
+                     });
+
+    QVERIFY(sender.start(path, 97));
+    QTRY_COMPARE_WITH_TIMEOUT(result.count, 1, 3000);
+    QVERIFY(!result.ok);
+    QCOMPARE(result.message,
+             QStringLiteral("对方接收失败：无法写入接收目录：拒绝访问"));
+    QVERIFY(!sender.busy());
+    QVERIFY2(sender.sentBytes() < quint64(content.size()), "拒收后不该把整份文件都发完");
+}
+
+// 串路 / 迟到的回执（transferId 不符）必须忽略，继续等自己的那一笔。
+void TestFileSender::ignoresMismatchedResult()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeTempFile(dir, QStringLiteral("mismatch.bin"), makeContent(1024));
+    QVERIFY(!path.isEmpty());
+
+    Wire wire;
+    QVERIFY(setupWire(&wire));
+    wire.autoAck = false;
+
+    lanrdp::FileSender sender(wire.senderSide.get());
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
+    RunResult result;
+    watch(&sender, &result);
+
+    QVERIFY(sender.start(path, 94));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !wire.frames.isEmpty()
+            && wire.frames.last().type == static_cast<quint8>(lanrdp::FrameType::FileEnd),
+        5000);
+
+    sendResult(wire.peerSide.get(), 999, true);
+    QTest::qWait(150);
+    QCOMPARE(result.count, 0);
+    QVERIFY(sender.busy());
+
+    sendResult(wire.peerSide.get(), 94, true);
+    QTRY_COMPARE_WITH_TIMEOUT(result.count, 1, 5000);
+    QVERIFY(result.ok);
+    QVERIFY(!sender.busy());
+}
+
+// 等回执期间取消：本地收场，不再发 FILE_CANCEL（对端已收完 / 已结束这一笔），
+// 之后迟到的回执也必须被忽略。
+void TestFileSender::cancelWhileAwaitingResultSendsNoCancelFrame()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeTempFile(dir, QStringLiteral("cancel-await.bin"), makeContent(1024));
+    QVERIFY(!path.isEmpty());
+
+    Wire wire;
+    QVERIFY(setupWire(&wire));
+    wire.autoAck = false;
+
+    lanrdp::FileSender sender(wire.senderSide.get());
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
+    RunResult result;
+    watch(&sender, &result);
+
+    QVERIFY(sender.start(path, 95));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !wire.frames.isEmpty()
+            && wire.frames.last().type == static_cast<quint8>(lanrdp::FrameType::FileEnd),
+        5000);
+
+    sender.cancel();
+    QCOMPARE(result.count, 1);
+    QVERIFY(!result.ok);
+    QCOMPARE(result.message, QStringLiteral("已取消发送"));
+    QVERIFY(!sender.busy());
+
+    // 迟到的成功回执不该把已经取消的传输翻成成功
+    sendResult(wire.peerSide.get(), 95, true);
+    QTest::qWait(150);
+    QCOMPARE(result.count, 1);
+    QVERIFY(!result.ok);
+
+    for (const lanrdp::Frame &frame : wire.frames) {
+        QVERIFY2(frame.type != static_cast<quint8>(lanrdp::FrameType::FileCancel),
+                 "等回执期间取消不该再发 FILE_CANCEL");
+    }
+}
+
+// 等回执时文件通道断开：立即失败，不干等到超时。
+void TestFileSender::disconnectWhileAwaitingResultFails()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeTempFile(dir, QStringLiteral("drop.bin"), makeContent(1024));
+    QVERIFY(!path.isEmpty());
+
+    Wire wire;
+    QVERIFY(setupWire(&wire));
+    wire.autoAck = false;
+
+    lanrdp::FileSender sender(wire.senderSide.get());
+    wire.resultSink = [&sender](const lanrdp::FileResult &r) { sender.onResult(r); };
+    RunResult result;
+    watch(&sender, &result);
+
+    QVERIFY(sender.start(path, 96));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !wire.frames.isEmpty()
+            && wire.frames.last().type == static_cast<quint8>(lanrdp::FrameType::FileEnd),
+        5000);
+
+    // 本地 socket 直接断开：FileSender 听 socket::disconnected
+    wire.senderSide->socket()->abort();
+
+    QTRY_COMPARE_WITH_TIMEOUT(result.count, 1, 3000);
+    QVERIFY(!result.ok);
+    QCOMPARE(result.message, QStringLiteral("等待对方确认时文件通道断开"));
+    QVERIFY(!sender.busy());
 }
 
 QTEST_GUILESS_MAIN(TestFileSender)

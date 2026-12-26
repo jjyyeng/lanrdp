@@ -21,6 +21,8 @@ constexpr std::size_t kFileHeaderFixedSize = 4 + 2 + 8;      // transferId + nam
 constexpr std::size_t kFileChunkHeaderSize = 4 + 8;          // transferId + offset
 constexpr std::size_t kFileEndSize         = 4 + 8 + kSha256Size;
 constexpr std::size_t kFileCancelSize      = 4;               // transferId
+constexpr std::size_t kFileResultFixedSize = 4 + 1;           // transferId + status
+constexpr std::size_t kFileResultMaxReason = 512;             // 失败原因 UTF-8 上限（字节）
 
 // FILE_HEADER（type=7）：一次传输的开场，声明文件名与总长度。
 struct FileHeader
@@ -58,6 +60,19 @@ std::optional<FileEnd> decodeFileEnd(const QByteArray &payload);
 // FILE_CANCEL（type=23）：发送端主动取消在途传输。载荷只有 transferId（4 B）。
 QByteArray                   encodeFileCancel(std::uint32_t transferId);
 std::optional<std::uint32_t> decodeFileCancel(const QByteArray &payload);
+
+// FILE_RESULT（type=27，v11）：接收端对一次传输的终态回执，走文件通道发回发送端。
+// 载荷：[transferId u32][status u8]（0 = 成功、1 = 失败）+ 可选原因（UTF-8，≤ 512 B）。
+// 发送端据此才判成功 / 带对端原因失败，不再「排进本地缓冲就算发送完成」。
+struct FileResult
+{
+    std::uint32_t transferId = 0;
+    bool          ok         = false;
+    QString       reason;    // 仅失败时有意义（成功时应为空）
+};
+
+QByteArray                encodeFileResult(const FileResult &result);
+std::optional<FileResult> decodeFileResult(const QByteArray &payload);
 
 // 把对端给的文件名清洗成可安全落盘的纯文件名：去掉目录部分与非法字符，
 // 处理 Windows 保留设备名与结尾点号；无法清洗时回退为 "file"。

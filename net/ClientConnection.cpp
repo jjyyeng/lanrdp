@@ -8,7 +8,9 @@
 #include "net/TcpRtt.h"
 #include "protocol/Clipboard.h"
 #include "protocol/FileChannel.h"
+#include "protocol/FileTransfer.h"
 #include "protocol/H264Frame.h"
+#include "protocol/ScreenCurtain.h"
 #include "protocol/ScreenFrame.h"
 #include "viewer/DecoderWorker.h"
 
@@ -207,18 +209,28 @@ void ClientConnection::connectTo(const QString &host, quint16 port, const QStrin
         emit handshakeFinished(true, QStringLiteral("connected to %1:%2").arg(host).arg(port));
     });
 
-    connect(authClient_, &AuthClient::failed, this, [this]() {
+    connect(authClient_, &AuthClient::failed, this, [this](AuthClient::FailReason reason) {
         if (handshakeReported_)
             return;
         handshakeReported_ = true;
         ready_             = false;
-        // 被拒不是网络故障：口令错重连只会再撞一次（每次都在被控端记一笔失败
-        // 退避），满员重连在对方空出名额前也不会成功。标记下来让重连判定短路。
+        // 被拒 / 握手前断开都不是网络故障：重连只会再撞一次（每次都在被控端记一笔
+        // 失败退避），满员重连在对方空出名额前也不会成功。标记下来让重连判定短路。
         authRejected_      = true;
-        emit logMessage(QStringLiteral("对方拒绝了连接：口令不正确或对方连接数已满（已停止自动重连）"));
-        emit statusMessage(tr("对方拒绝连接：口令不正确或对方连接数已满"));
+        if (reason == AuthClient::FailReason::Denied) {
+            emit logMessage(QStringLiteral("对方拒绝了连接：口令不正确或对方连接数已满（已停止自动重连）"));
+            emit statusMessage(tr("对方拒绝连接：口令不正确或对方连接数已满"));
+            emit handshakeFinished(false, QStringLiteral("denied"));
+        } else {
+            // 没有收到 DENY 就断了：典型是旧版本对端（如 v9）先发的 CHALLENGE 版本号
+            // 不符，本端 Session 判流损坏并断开；也可能对端退出 / 网络断。
+            // 绝不能报成「口令不正确」—— 用户会去反复核对口令，而真正要做的是更新版本。
+            emit logMessage(QStringLiteral(
+                "对方在握手完成前断开了连接：可能两端版本不一致，或对方已退出（已停止自动重连）"));
+            emit statusMessage(tr("对方在握手完成前断开了连接：可能两端版本不一致，请更新到同一版本"));
+            emit handshakeFinished(false, QStringLiteral("disconnected"));
+        }
         emit stateChanged();
-        emit handshakeFinished(false, QStringLiteral("denied"));
     });
 
     connect(socket, &QTcpSocket::connected, this, [this, host, port]() {
@@ -306,6 +318,13 @@ void ClientConnection::teardown()
 
     // 远程光标叠层属于「这条连接的那台机器」，断连即收起（位置 / 形状都不该留着）。
     emit cursorReset();
+
+    // v11：遮挡遮罩也属于「这条连接的那台机器」，断连即撤掉（不能停在一句
+    // 「对方已开启隐私遮挡」上，让人以为对方还盖着黑布）。
+    if (peerCurtained_) {
+        peerCurtained_ = false;
+        emit curtainChanged(false);
+    }
 
     // 发送器绑定在文件通道的 session 上；必须先中止并解绑（文件通道已在上方 drop）。
     if (fileQueue_) {
@@ -535,6 +554,21 @@ void ClientConnection::ensureFileReceiver()
     connect(fileReceiver_, &FileReceiver::finished, this,
             [this](bool ok, const QString &path, const QString &message) {
                 emit fileReceived(ok, path, message);
+            });
+
+    // v11：本端（控制端）作为接收方的终态回执，经当前文件通道发给被控端。
+    // 只回给属于这条控制会话的来源（Source 在本端是 session_ 控制会话指针）。
+    connect(fileReceiver_, &FileReceiver::resultReady, this,
+            [this](FileReceiver::Source from, std::uint32_t transferId, bool ok,
+                   const QString &reason) {
+                if (!fileSession_ || !fileReady_ || from != session_)
+                    return;
+                FileResult result;
+                result.transferId = transferId;
+                result.ok         = ok;
+                result.reason     = reason;
+                fileSession_->sendFrame(static_cast<std::uint8_t>(FrameType::FileResult),
+                                        encodeFileResult(result));
             });
 }
 
@@ -784,6 +818,16 @@ void ClientConnection::handleFileFrame(const Frame &frame)
         return;
     }
 
+    // v11：FILE_RESULT —— 对端对我方发出文件的回执。回执可能在令牌被收回之后
+    // 才到（发完那一刻还持着），所以不过 hasToken_ 门，直接交给发送队列按
+    // transferId 对账（不匹配 / 已收场自然忽略）。
+    if (type == static_cast<std::uint8_t>(FrameType::FileResult)) {
+        const auto result = decodeFileResult(frame.payload);
+        if (result && fileQueue_)
+            fileQueue_->onResult(*result);
+        return;
+    }
+
     // 文件（被控端 → 本端）：只有**本端持着操作权**时才收。
     // `hasToken_` 就是同一道门 —— 只是看着画面的人不该有办法往本机硬盘写文件。
     // FILE_CANCEL 也走这里（协议 v9 补上转发：对端取消时立刻清理半截文件）。
@@ -917,6 +961,19 @@ void ClientConnection::handleFrame(const Frame &frame)
             }
         }
         emit screenListChanged(screenList_);
+        return;
+    }
+
+    // 隐私遮挡状态（v11）：被控端开启 / 解除遮挡时广播；坏载荷静默丢弃。
+    // 重复收到同一状态不重复发信号（幂等）。
+    if (type == static_cast<std::uint8_t>(FrameType::ScreenCurtain)) {
+        const auto on = decodeScreenCurtain(frame.payload);
+        if (!on)
+            return;
+        if (peerCurtained_ == *on)
+            return;
+        peerCurtained_ = *on;
+        emit curtainChanged(*on);
         return;
     }
 

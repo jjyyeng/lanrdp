@@ -45,6 +45,7 @@ bool isFileRelatedFrame(std::uint8_t type)
     case FrameType::FileChunk:
     case FrameType::FileEnd:
     case FrameType::FileCancel:
+    case FrameType::FileResult:
         return true;
     default:
         return false;

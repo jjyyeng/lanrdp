@@ -31,6 +31,12 @@ FileSender::FileSender(Session *session, QObject *parent)
 {
     rateTimer_.setSingleShot(true);
     connect(&rateTimer_, &QTimer::timeout, this, &FileSender::pump);
+
+    resultTimer_.setSingleShot(true);
+    connect(&resultTimer_, &QTimer::timeout, this, [this]() {
+        if (state_ == State::AwaitingResult)
+            conclude(false, QStringLiteral("等待对方确认超时"));
+    });
 }
 
 FileSender::~FileSender() = default;
@@ -48,7 +54,9 @@ void FileSender::ensureConnections()
     });
 
     connect(socket, &QTcpSocket::disconnected, this, [this]() {
-        if (state_ == State::Sending)
+        if (state_ == State::AwaitingResult)
+            conclude(false, QStringLiteral("等待对方确认时文件通道断开"));
+        else if (state_ == State::Sending)
             conclude(false, QStringLiteral("传输中连接断开"));
     });
 
@@ -57,7 +65,7 @@ void FileSender::ensureConnections()
 
 bool FileSender::start(const QString &path, std::uint32_t transferId)
 {
-    if (state_ == State::Sending)
+    if (state_ != State::Idle)
         conclude(false, QStringLiteral("上一次传输尚未结束，已中止"));
 
     path_ = path;
@@ -124,19 +132,42 @@ void FileSender::sendCancelFrame()
 
 void FileSender::abort()
 {
-    if (state_ != State::Sending)
+    if (state_ == State::Idle)
         return;
     // 连接还活着就说一声取消，对端不用等到无块超时才发现（连接已断时无意义，跳过）。
-    sendCancelFrame();
+    if (state_ == State::Sending)
+        sendCancelFrame();
     conclude(false, QStringLiteral("发送被中止"));
 }
 
 void FileSender::cancel()
 {
-    if (state_ != State::Sending)
+    if (state_ == State::Idle)
         return;
-    sendCancelFrame();
+    // 等回执期间对端已经把这一笔收完 / 已收场，FILE_CANCEL 没有意义（也不会被处理）。
+    if (state_ == State::Sending)
+        sendCancelFrame();
     conclude(false, QStringLiteral("已取消发送"));
+}
+
+void FileSender::onResult(const FileResult &result)
+{
+    if (state_ == State::Idle || result.transferId != transferId_)
+        return;   // 没有在传 / 已取消 / 已超时：迟到或串路的回执忽略
+    if (result.ok && state_ != State::AwaitingResult)
+        return;   // 还没发完 FILE_END 就收到「成功」：不可信，忽略
+
+    // 对端在 HEADER 阶段就拒收了（目录不可写 / 超限 / 空间不足）：
+    // 这时发送端可能还在 Sending，必须立刻停发并报失败，不能把剩余块全倒完
+    // 再干等 10 s 超时。失败回执在 Sending / AwaitingResult 两个阶段都接受。
+    resultTimer_.stop();
+    if (result.ok) {
+        conclude(true, QStringLiteral("对方已接收并校验通过"));
+        return;
+    }
+    const QString reason = result.reason.trimmed();
+    conclude(false, QStringLiteral("对方接收失败：%1")
+                        .arg(reason.isEmpty() ? QStringLiteral("未说明原因") : reason));
 }
 
 void FileSender::setRateLimitBytesPerSecond(quint64 bytesPerSec)
@@ -225,7 +256,10 @@ void FileSender::pump()
                 return;
             }
             session_->sendFrame(static_cast<quint8>(FrameType::FileEnd), endPayload);
-            conclude(true, QStringLiteral("发送完成"));
+            // v11：不再「排进本地缓冲就算发送完成」—— 等对端 FILE_RESULT 回执。
+            state_ = State::AwaitingResult;
+            if (resultTimeoutMs_ > 0)
+                resultTimer_.start(resultTimeoutMs_);
             return;
         }
 
@@ -273,6 +307,7 @@ void FileSender::conclude(bool ok, const QString &message)
     transferId_ = 0;
     rateTimer_.stop();
     rateClock_.invalidate();
+    resultTimer_.stop();
 
     if (file_) {
         file_->close();

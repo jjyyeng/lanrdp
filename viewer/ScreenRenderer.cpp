@@ -7,6 +7,7 @@
 #include <QDragEnterEvent>
 #include <QDragLeaveEvent>
 #include <QDropEvent>
+#include <QFocusEvent>
 #include <QKeyEvent>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -174,14 +175,20 @@ void ScreenRenderer::setFrame(const QImage &frame)
 {
     if (frame.isNull())
         return;
+    const QRect before = pictureRect();
     frame_ = frame;
+    if (pictureRect() != before)
+        emit pictureRectChanged();
     update();
 }
 
 void ScreenRenderer::clear()
 {
+    const QRect before = pictureRect();
     frame_ = QImage();
     resetRemoteCursor();
+    if (pictureRect() != before)
+        emit pictureRectChanged();
     update();
 }
 
@@ -261,8 +268,17 @@ void ScreenRenderer::setStale(bool on)
 
 bool ScreenRenderer::remoteCursorDrawable() const
 {
-    return !stale_ && remoteCursorVisible_ && !remoteCursorShape_.isNull()
+    return !stale_ && !curtained_ && remoteCursorVisible_ && !remoteCursorShape_.isNull()
            && remoteCursorNormW_ > 0 && remoteCursorNormH_ > 0;
+}
+
+void ScreenRenderer::setCurtained(bool on)
+{
+    if (curtained_ == on)
+        return;
+    curtained_ = on;
+    updateLocalCursorShape();
+    update();
 }
 
 void ScreenRenderer::updateLocalCursorShape()
@@ -354,6 +370,13 @@ QRect ScreenRenderer::scaledTargetRect(const QSize &frameSize, const QSize &widg
     const int height = qMax(1, static_cast<int>(frameSize.height() * scale));
 
     return QRect((widgetSize.width() - width) / 2, (widgetSize.height() - height) / 2, width, height);
+}
+
+QRect ScreenRenderer::pictureRect() const
+{
+    if (frame_.isNull())
+        return QRect();
+    return scaledTargetRect(frame_.size(), size());
 }
 
 bool ScreenRenderer::mapToNormalized(const QPoint &widgetPos,
@@ -460,7 +483,14 @@ void ScreenRenderer::paintEvent(QPaintEvent *)
             painter.setRenderHint(QPainter::SmoothPixmapTransform, smooth_);
             painter.drawImage(target, frame_);
 
-            if (stale_) {
+            if (curtained_) {
+                // 对方开了隐私遮挡：整块盖黑（不只是压暗），并说明原因 ——
+                // 否则用户会以为断线 / 花屏。压掉下面的灰显 / 接管 / 点此开启提示
+                // 与远端光标：遮挡期间画面里没有任何远端内容可看。
+                painter.fillRect(target, Qt::black);
+                painter.setPen(QColor(235, 205, 130));
+                painter.drawText(target, Qt::AlignCenter, tr("对方已开启隐私遮挡"));
+            } else if (stale_) {
                 // 最后一帧 —— 压一层暗色 + 明说状态，别让人以为只是画面卡住了。
                 painter.fillRect(target, QColor(0, 0, 0, 150));
                 painter.setPen(QColor(235, 205, 130));
@@ -674,6 +704,20 @@ void ScreenRenderer::keyReleaseEvent(QKeyEvent *event)
     if (handleKeyEvent(event, false))
         return;
     QWidget::keyReleaseEvent(event);
+}
+
+void ScreenRenderer::focusOutEvent(QFocusEvent *event)
+{
+    // 只在「本窗口失去激活」时补发（ActiveWindowFocusReason）：
+    //   · 按 Win：先收到 KeyPress，随即本机开始菜单抢走激活 —— Win 的 KeyRelease
+    //     送到开始菜单、本控件永远收不到 ⇒ 被控端 Win 一直按着，再按 D 就是 Win+D
+    //    （真机 2026-12-25 复现）；
+    //   · Alt+Tab / 点到别的程序同理，该键的抬起也会丢。
+    // ⚠️ 不能对所有失焦都补：点悬浮条（MouseFocusReason）和菜单栏（MenuBarFocusReason）
+    //    只是窗口内焦点移动，用户可能还按着键；Alt 另有 ModifierKeyGuard 转发抬起。
+    if (event->reason() == Qt::ActiveWindowFocusReason)
+        releaseAllPressed();
+    QWidget::focusOutEvent(event);
 }
 
 } // namespace lanrdp

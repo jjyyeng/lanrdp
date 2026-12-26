@@ -78,6 +78,7 @@ int main(int argc, char *argv[])
     const int     expectFrameMs  = opt.expectFrameMs;
     const int     measureSeconds = opt.measureSeconds;
     const int     sendWaitMs     = opt.sendWaitMs;
+    const int     sendInputIntervalMs = opt.sendInputIntervalMs;
     const int     holdTokenMs    = opt.holdTokenMs;
     const int     tokenWaitMs    = opt.tokenWaitMs;
     const quint16 sendNx         = opt.sendNx;
@@ -282,7 +283,8 @@ int main(int argc, char *argv[])
     // 先等输入令牌（连接成功后 MainWindow 已自动 requestToken），拿到才发输入。
     if (sendInput && connectMode) {
         QObject::connect(&window, &MainWindow::handshakeResult, &window,
-                         [&app, &window, sendNx, sendNy, sendWaitMs, tokenWaitMs](bool ok, const QString &) {
+                         [&app, &window, sendNx, sendNy, sendWaitMs, tokenWaitMs,
+                          sendInputIntervalMs](bool ok, const QString &) {
                              QTextStream out(stdout);
                              if (!ok) {
                                  out << "SENT SKIP handshake-failed" << Qt::endl;
@@ -296,15 +298,42 @@ int main(int argc, char *argv[])
                              tokenTimeout->setInterval(tokenWaitMs);
 
                              QObject::connect(&window, &MainWindow::tokenStateChanged, &window,
-                                              [&app, &window, sendNx, sendNy, sendWaitMs, tokenTimeout](bool hasToken) {
+                                              [&app, &window, sendNx, sendNy, sendWaitMs,
+                                               sendInputIntervalMs, tokenTimeout](bool hasToken) {
                                                   if (!hasToken)
                                                       return;
                                                   tokenTimeout->stop();
                                                   window.sendMouseMove(sendNx, sendNy);
-                                                  QTextStream inner(stdout);
-                                                  inner << "SENT input-move " << sendNx << ' '
-                                                        << sendNy << Qt::endl;
-                                                  inner.flush();
+                                                  {
+                                                      QTextStream inner(stdout);
+                                                      inner << "SENT input-move " << sendNx << ' '
+                                                            << sendNy << Qt::endl;
+                                                      inner.flush();
+                                                  }
+                                                  if (sendInputIntervalMs > 0) {
+                                                      // 压测输入节奏：每 interval 发一次（交替 nx / nx-1，
+                                                      // 让对端看到真实移动），持续到 sendWaitMs 结束。
+                                                      auto  step  = std::make_shared<int>(0);
+                                                      auto *timer = new QTimer(&window);
+                                                      timer->setTimerType(Qt::PreciseTimer);
+                                                      timer->setInterval(sendInputIntervalMs);
+                                                      QObject::connect(
+                                                          timer, &QTimer::timeout, &window,
+                                                          [&window, sendNx, sendNy, step]() {
+                                                              const int n  = ++*step;
+                                                              const quint16 nx =
+                                                                  (n % 2 == 0) ? sendNx
+                                                                               : (sendNx > 0
+                                                                                      ? sendNx - 1
+                                                                                      : sendNx + 1);
+                                                              window.sendMouseMove(nx, sendNy);
+                                                              QTextStream out(stdout);
+                                                              out << "SENT input-move #" << n << ' '
+                                                                  << nx << ' ' << sendNy << Qt::endl;
+                                                              out.flush();
+                                                          });
+                                                      timer->start();
+                                                  }
                                                   QTimer::singleShot(sendWaitMs, &app,
                                                                      [&app]() { app.exit(0); });
                                               });

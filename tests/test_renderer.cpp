@@ -27,6 +27,8 @@ private slots:
     // 缩小时**一律**平滑：这条钉住「不再有最近邻档」
     void shrinkIsNeverNearestNeighbour();
     void storesAndClearsFrame();
+    // v11：对端开启隐私遮挡时整块画面盖黑 + 提示，且不叠远端光标
+    void curtainMasksFrameAndHidesRemoteCursor();
     // 「点此操作对方电脑」只对有远端的格子有意义（本机预览格必须不显示）
     void hintOnlyForCellsWithRemote();
     void pressOnHintRequestsEnableOnlyWhenHintShown();
@@ -42,6 +44,9 @@ private slots:
     void disablingInputReleasesPressedKeys();
     // ⚠️ 失焦**不**补发（点悬浮条会失焦，误松键）
     void losingFocusDoesNotReleasePressedKeys();
+    // 但本窗口失去激活（按 Win 唤出本机开始菜单 / Alt+Tab 切走）时，抬起会被系统送到
+    // 别的窗口，本控件永远收不到 ⇒ 必须补发，否则远端 Win 永久按下（再按 D 变成 Win+D）
+    void activationLossReleasesPressedKeys();
     // 按住期间 NumLock 被切：release 映射成主键盘码，按 vk 记账不命中 ⇒ 抬起被吞
     void releaseAfterNumLockToggleStillReleases();
     // 未映射键（vk == 0）：首次按下冒泡给上层，长按重复也必须冒泡 —— 否则同一次按键前后不一致
@@ -149,6 +154,68 @@ void TestRenderer::storesAndClearsFrame()
     renderer.clear();
     QVERIFY(!renderer.hasFrame());
     renderer.repaint();
+}
+
+void TestRenderer::curtainMasksFrameAndHidesRemoteCursor()
+{
+    lanrdp::ScreenRenderer renderer;
+    renderer.setInputHintEnabled(false);
+    renderer.resize(360, 270);
+
+    QImage frame(360, 270, QImage::Format_ARGB32);
+    frame.fill(Qt::green);
+    renderer.setFrame(frame);
+
+    // 远端光标（红色 8×8，放画面正中）：遮挡前应该能看到
+    QImage cursor(8, 8, QImage::Format_ARGB32);
+    cursor.fill(Qt::red);
+    renderer.setRemoteCursorShape(cursor, 65535 * 8 / 360, 65535 * 8 / 270);
+    renderer.setRemoteCursorPos(true, 32768, 32768);
+    QVERIFY(renderer.remoteCursorVisible());
+
+    auto hasRed = [](const QImage &img) {
+        for (int y = 0; y < img.height(); ++y)
+            for (int x = 0; x < img.width(); ++x)
+                if (qRed(img.pixel(x, y)) > 200 && qGreen(img.pixel(x, y)) < 60)
+                    return true;
+        return false;
+    };
+    auto hasWarmText = [](const QImage &img) {
+        // 提示文案用 QColor(235, 205, 130)：扫偏黄像素即可
+        for (int y = 0; y < img.height(); ++y)
+            for (int x = 0; x < img.width(); ++x) {
+                const QRgb p = img.pixel(x, y);
+                if (qRed(p) > 150 && qGreen(p) > 120 && qBlue(p) < 160
+                    && qRed(p) > qBlue(p) + 20)
+                    return true;
+            }
+        return false;
+    };
+
+    QImage before(360, 270, QImage::Format_ARGB32);
+    before.fill(Qt::transparent);
+    renderer.render(&before);
+    QVERIFY2(hasRed(before), "未遮挡时远端光标应该画出来");
+
+    renderer.setCurtained(true);
+    QVERIFY(renderer.isCurtained());
+
+    QImage covered(360, 270, QImage::Format_ARGB32);
+    covered.fill(Qt::transparent);
+    renderer.render(&covered);
+    // 画面区域被纯黑盖住（角落原来一定是绿色）
+    QCOMPARE(covered.pixelColor(4, 4), QColor(0, 0, 0));
+    QCOMPARE(covered.pixelColor(355, 4), QColor(0, 0, 0));
+    QVERIFY2(!hasRed(covered), "遮挡期间不该叠远端光标");
+    QVERIFY2(hasWarmText(covered), "遮挡遮罩上必须有「对方已开启隐私遮挡」提示文字");
+
+    renderer.setCurtained(false);
+    QVERIFY(!renderer.isCurtained());
+    QImage again(360, 270, QImage::Format_ARGB32);
+    again.fill(Qt::transparent);
+    renderer.render(&again);
+    QCOMPARE(again.pixelColor(4, 4), QColor(Qt::green));
+    QVERIFY2(hasRed(again), "解除遮挡后远端光标恢复显示");
 }
 
 void TestRenderer::normalizedMappingIsScaleInvariant()
@@ -532,6 +599,45 @@ void TestRenderer::losingFocusDoesNotReleasePressedKeys()
     renderer.releaseAllPressed();
     QCOMPARE(keys.count(), 1);
     QCOMPARE(keys.at(0).at(1).toBool(), false);
+}
+
+// 真机 2026-12-25：按一下 Win 后本机开始菜单抢走激活，Win 的 KeyRelease 送到开始菜单、
+// 本控件收不到 ⇒ 被控端 Win 一直按着，之后按 D 变成 Win+D 显示桌面。
+// 窗口失去激活时补发全部按下的键（含 Win）。
+void TestRenderer::activationLossReleasesPressedKeys()
+{
+    lanrdp::ScreenRenderer renderer;
+    primeRenderer(renderer);
+
+    QSignalSpy keys(&renderer, &lanrdp::ScreenRenderer::keyChanged);
+
+    QKeyEvent winPress(QEvent::KeyPress, Qt::Key_Meta, Qt::MetaModifier, 0xE05B, 0x5B, 0);
+    QCoreApplication::sendEvent(&renderer, &winPress);
+    QCOMPARE(keys.count(), 1);
+    QCOMPARE(keys.at(0).at(0).toInt(), 0x5B);
+    QCOMPARE(keys.at(0).at(1).toBool(), true);
+    keys.clear();
+
+    // 本机开始菜单 / 另一个窗口抢走激活 ⇒ FocusOut(ActiveWindowFocusReason)
+    QFocusEvent focusOut(QEvent::FocusOut, Qt::ActiveWindowFocusReason);
+    QCoreApplication::sendEvent(&renderer, &focusOut);
+
+    QCOMPARE(keys.count(), 1);
+    QCOMPARE(keys.at(0).at(0).toInt(), 0x5B);
+    QCOMPARE(keys.at(0).at(1).toBool(), false);
+
+    // 已补发过：集合清空，后续真正松手/再释放不重复发
+    keys.clear();
+    renderer.releaseAllPressed();
+    QCOMPARE(keys.count(), 0);
+
+    // 对照：窗口内点悬浮条那种失焦（MouseFocusReason）仍不补发
+    QKeyEvent ctrlPress(QEvent::KeyPress, Qt::Key_Control, Qt::NoModifier);
+    QCoreApplication::sendEvent(&renderer, &ctrlPress);
+    keys.clear();
+    QFocusEvent barFocusOut(QEvent::FocusOut, Qt::MouseFocusReason);
+    QCoreApplication::sendEvent(&renderer, &barFocusOut);
+    QCOMPARE(keys.count(), 0);
 }
 
 void TestRenderer::leftAndRightCtrlDoNotInterfere()

@@ -28,9 +28,12 @@ constexpr std::uint16_t kMagic    = 0x4C52;
 //        CLIPBOARD_FILES 与 FILE_* 全部改走文件通道；见 protocol/FileChannel.h）。
 // **v10 = 口令 KDF**（挑战-响应改用 PBKDF2-HMAC-SHA256 派生密钥后再 HMAC nonce，
 //        帧格式不变；只为了让新旧端硬判不混跑，必须升版本；见 net/Auth.h）。
+// **v11 = 文件回执 + 遮挡黑屏**（FILE_RESULT 27：文件通道上接收端对一次传输的终态
+//        回执，发送端据此判成功 / 带对端原因失败；SCREEN_CURTAIN 28：被控端遮挡
+//        状态帧，控制端画黑遮罩与提示；见 protocol/FileTransfer.h / ScreenCurtain.h）。
 // v1 的「客户端先发 sha256 摘要」流程已废弃且被拒（tryParse 对不上版本直接 Invalid）。
 // 单二进制双角色、两端同时更新 ⇒ 无兼容负担（同心跳帧：本就要求同版本）。
-constexpr std::uint8_t  kVersion  = 10;
+constexpr std::uint8_t  kVersion  = 11;
 
 // 帧头固定 8 字节：
 // Magic[2]='LR' | Version[1] | Type[1] | PayloadLen[4, little-endian]
@@ -108,6 +111,12 @@ enum class FrameType : std::uint8_t
     // 控制端另开第二条 TCP（文件通道）时在 HANDSHAKE_REQ 载荷里带上它完成绑定。
     // 只在控制通道出现一次；文件通道只允许 CLIPBOARD_FILES / FILE_* 与握手帧。
     FileChannelTicket  = 26,
+    // 文件回执（v11）：文件通道上接收端对一次传输的终态回执（成功 / 失败 + 原因）。
+    // 只允许走文件通道；控制通道收到忽略。见 protocol/FileTransfer.h。
+    FileResult         = 27,
+    // 隐私遮挡状态（v11）：被控端在控制通道广播 [on/off]；控制端据此画黑遮罩 +
+    // 「对方已开启隐私遮挡」。遮挡期间新连入在鉴权后补发当前状态。
+    ScreenCurtain      = 28,
 };
 
 // 从字节流前端解析一帧的结果
