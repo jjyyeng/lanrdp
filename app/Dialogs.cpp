@@ -700,6 +700,10 @@ SettingsDialog::SettingsDialog(const Config &initial, QWidget *parent)
     input_->setObjectName(QStringLiteral("inputCheck"));
     input_->setChecked(initial.inputEnabled);
 
+    captureWinKey_ = new QCheckBox(tr("捕获 Win 键（不弹出本机开始菜单）"), this);
+    captureWinKey_->setObjectName(QStringLiteral("captureWinKeyCheck"));
+    captureWinKey_->setChecked(initial.captureWinKey);
+
     overlayBarHidden_ = new QCheckBox(tr("隐藏悬浮操作条"), this);
     overlayBarHidden_->setObjectName(QStringLiteral("overlayBarHiddenCheck"));
     overlayBarHidden_->setChecked(initial.overlayBarHidden);
@@ -736,7 +740,7 @@ SettingsDialog::SettingsDialog(const Config &initial, QWidget *parent)
     connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
-    // 八个开关里「键鼠控制」与「隐藏悬浮操作条」不记住，这句是唯一必须留在界面上的说明 ——
+    // 九个开关里「键鼠控制」与「隐藏悬浮操作条」不记住，这句是唯一必须留在界面上的说明 ——
     // 它不是对某个选项的解释，而是对「例外」的声明：不说，用户会以为下次开程序
     // 自己昨天勾过的操作权限 / 隐藏掉的条还在。
     auto *footnote = new QLabel(tr("以上设置会自动保存，键鼠控制与悬浮操作条显隐除外。"), this);
@@ -758,6 +762,7 @@ SettingsDialog::SettingsDialog(const Config &initial, QWidget *parent)
     box->addWidget(singleInstance_);
     box->addWidget(autoStart_);
     box->addWidget(input_);
+    box->addWidget(captureWinKey_);
     box->addWidget(overlayBarHidden_);
     rateRow->addWidget(rateLabel);
     rateRow->addWidget(rateLimit_, 1);
@@ -778,6 +783,7 @@ SettingsDialog::Config SettingsDialog::config() const
     c.singleInstance = singleInstance_->isChecked();
     c.autoStart      = autoStart_->isChecked();
     c.inputEnabled   = input_->isChecked();
+    c.captureWinKey  = captureWinKey_->isChecked();
     c.overlayBarHidden = overlayBarHidden_->isChecked();
     c.sendRateLimit  = rateLimit_->currentData().toULongLong();
     return c;

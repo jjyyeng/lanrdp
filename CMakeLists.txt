@@ -164,6 +164,8 @@ set(LANRDP_UI_SOURCES
     # 口令框（内嵌「显示 / 隐藏」开关），两个启动对话框共用
     app/PasswordEdit.cpp
     viewer/ScreenRenderer.cpp
+    # 捕获左右 Win 的低级键盘钩子（K-1）：WH_KEYBOARD_LL 挂 GUI 线程，回调只判定 + 入队
+    viewer/KeyboardHook.cpp
     # Phase 17：画面顶部悬浮操作条（独立子控件）
     viewer/ScreenOverlayBar.cpp
     # Phase 18：多视窗网格宿主（1×1 / 1×2 / 左大右两小 / 2×2 + 占满）
@@ -537,6 +539,14 @@ add_dependencies(test_i18n lanrdp)
 # 真实 RegisterHotKey 在无桌面会话里必然失败，所以注册行为必须能注入假平台。
 lanrdp_add_test(test_globalhotkey
     SOURCES tests/test_globalhotkey.cpp app/GlobalHotkey.cpp
+    LIBS Qt6::Widgets
+    LABELS "ui"
+)
+
+# K-1 低级键盘钩子：纯函数判定（吞/放行/配对/注入过滤/左右 Win 解码）+ 门控真值表 +
+# 假平台验证装卸与异步转发。真钩子留给真机冒烟（离线环境 SetWindowsHookEx 未必可用）。
+lanrdp_add_test(test_keyboardhook
+    SOURCES tests/test_keyboardhook.cpp viewer/KeyboardHook.cpp
     LIBS Qt6::Widgets
     LABELS "ui"
 )

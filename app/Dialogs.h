@@ -193,6 +193,9 @@ public:
         bool inputEnabled   = false;  // 键鼠控制（仅本次运行）
         // 彻底隐藏画面顶部的悬浮操作条（仅本次运行；【视图】里的「常显」是另一项）。
         bool overlayBarHidden = false;
+        // 控制端会话中捕获左右 Win 键（低级键盘钩子）：按 Win 只发往对方，不弹本机开始菜单。
+        // 跨会话保存，默认开 —— 关掉 = 保留本机 Win 快捷键（也会弹本机开始菜单）。
+        bool captureWinKey  = true;
         // 文件发送限速（字节/秒，0 = 不限）。预设下拉里选，跨会话保存。
         quint64 sendRateLimit = 0;
     };
@@ -210,6 +213,7 @@ private:
     QCheckBox *autoStart_      = nullptr;
     QCheckBox *input_          = nullptr;
     QCheckBox *overlayBarHidden_ = nullptr;
+    QCheckBox *captureWinKey_  = nullptr;
     QComboBox *rateLimit_      = nullptr;
 };
 

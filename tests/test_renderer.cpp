@@ -55,6 +55,14 @@ private slots:
     void holdingKeyRepeatsUntilReleased();
     // 修饰键（Win / Ctrl / Alt / Shift）长按不连发：真实键盘无重复；Win 连发会让远端开始菜单乱弹
     void modifierKeysDoNotRepeat();
+    // K-1：钩子转发的 raw-key 入口（Win）—— 与 Qt 路径共享记账 / 门控 / 不连发 / 补发抬起
+    void rawWinKeySinglePressAndRelease();
+    void rawWinKeyDoesNotRepeat();
+    void rawWinKeyRespectsGateAndFinishingOnDisable();
+    void rawWinKeysLeftAndRightIndependent();
+    // K-1 真机（12-28）：Win+L 仍锁本机（系统安全键，钩子拦不住）⇒ Win 被捕获
+    // 按住期间 L 不得转发给远端，避免被控端也被锁；非 Win 按住时 L 照常转发。
+    void rawWinSuppressesLForwardingWhileWinHeld();
     // Windows 自动重复会先补发 isAutoRepeat 的 KeyRelease：不得当成松手掐断连发
     void autoRepeatReleaseDoesNotStopKeyRepeat();
     void disablingInputStopsKeyRepeat();
@@ -529,6 +537,172 @@ void TestRenderer::modifierKeysDoNotRepeat()
     QKeyEvent aPress(QEvent::KeyPress, Qt::Key_A, Qt::NoModifier);
     QCoreApplication::sendEvent(&renderer, &aPress);
     QTRY_VERIFY_WITH_TIMEOUT(keys.count() >= 2, 1200);
+}
+
+// K-1：低级键盘钩子吞掉 Win 后由 raw-key 入口转发。行为必须与普通按键一致：
+// 左右 Win 按 0x5B / 0x5C + 扩展位发；抬起要销账；没记过的抬起忽略。
+void TestRenderer::rawWinKeySinglePressAndRelease()
+{
+    lanrdp::ScreenRenderer renderer;
+    primeRenderer(renderer);
+
+    QSignalSpy keys(&renderer, &lanrdp::ScreenRenderer::keyChanged);
+
+    QVERIFY(renderer.handleRawKey(0x5B, true, true));
+    QCOMPARE(keys.count(), 1);
+    QCOMPARE(keys.at(0).at(0).toInt(), 0x5B);
+    QCOMPARE(keys.at(0).at(1).toBool(), true);
+    QCOMPARE(keys.at(0).at(2).toBool(), true);
+
+    QVERIFY(renderer.handleRawKey(0x5B, true, false));
+    QCOMPARE(keys.count(), 2);
+    QCOMPARE(keys.at(1).at(0).toInt(), 0x5B);
+    QCOMPARE(keys.at(1).at(1).toBool(), false);
+
+    // 没记过的抬起：忽略，不凭空造事件
+    QVERIFY(!renderer.handleRawKey(0x5C, true, false));
+    QCOMPARE(keys.count(), 2);
+
+    // 右 Win 走 0x5C（不是 0x5B + 扩展位）
+    QVERIFY(renderer.handleRawKey(0x5C, true, true));
+    QCOMPARE(keys.count(), 3);
+    QCOMPARE(keys.at(2).at(0).toInt(), 0x5C);
+    QCOMPARE(keys.at(2).at(1).toBool(), true);
+    QVERIFY(renderer.handleRawKey(0x5C, true, false));
+    QCOMPARE(keys.count(), 4);
+    QCOMPARE(keys.at(3).at(1).toBool(), false);
+}
+
+// Win 是修饰键：经 raw-key 入口同样不进连发定时器（长按静默，只发一次按下）。
+void TestRenderer::rawWinKeyDoesNotRepeat()
+{
+    lanrdp::ScreenRenderer renderer;
+    primeRenderer(renderer);
+
+    QSignalSpy keys(&renderer, &lanrdp::ScreenRenderer::keyChanged);
+
+    QVERIFY(renderer.handleRawKey(0x5B, true, true));
+    QTest::qWait(700);   // 超过 500 ms 起始延迟，也不能出现重复 KeyDown
+    QCOMPARE(keys.count(), 1);
+
+    QVERIFY(renderer.handleRawKey(0x5B, true, false));
+    QCOMPARE(keys.count(), 2);
+    QCOMPARE(keys.at(1).at(1).toBool(), false);
+}
+
+// 门控与补发：关着键鼠时按下不转发；按住 Win 时关开关要补发抬起（否则远端 Win 卡死）；
+// 关开关后的物理抬起经 raw-key 进来也只会被忽略（集合已清空，不会重复发）。
+void TestRenderer::rawWinKeyRespectsGateAndFinishingOnDisable()
+{
+    lanrdp::ScreenRenderer renderer;
+    renderer.resize(960, 540);
+    renderer.setInputEnabled(false);
+
+    QSignalSpy keys(&renderer, &lanrdp::ScreenRenderer::keyChanged);
+
+    QVERIFY(!renderer.handleRawKey(0x5B, true, true));
+    QCOMPARE(keys.count(), 0);
+
+    renderer.setInputEnabled(true);
+    QVERIFY(renderer.handleRawKey(0x5B, true, true));
+    QCOMPARE(keys.count(), 1);
+    keys.clear();
+
+    renderer.setInputEnabled(false);   // 内部 releaseAllPressed 补发 Win 抬起
+    QCOMPARE(keys.count(), 1);
+    QCOMPARE(keys.at(0).at(0).toInt(), 0x5B);
+    QCOMPARE(keys.at(0).at(1).toBool(), false);
+    QCOMPARE(keys.at(0).at(2).toBool(), true);
+
+    // 物理抬起姗姗来迟：集合里已经没有它，忽略（不重复发抬起）
+    QVERIFY(!renderer.handleRawKey(0x5B, true, false));
+    QCOMPARE(keys.count(), 1);
+}
+
+// 左右 Win 的账互相独立：同时按住再松开其中一个，另一个仍在集合里，releaseAll 才补发它。
+void TestRenderer::rawWinKeysLeftAndRightIndependent()
+{
+    lanrdp::ScreenRenderer renderer;
+    primeRenderer(renderer);
+
+    QSignalSpy keys(&renderer, &lanrdp::ScreenRenderer::keyChanged);
+
+    QVERIFY(renderer.handleRawKey(0x5B, true, true));
+    QVERIFY(renderer.handleRawKey(0x5C, true, true));
+    QCOMPARE(keys.count(), 2);
+
+    QVERIFY(renderer.handleRawKey(0x5B, true, false));
+    QCOMPARE(keys.count(), 3);
+
+    renderer.releaseAllPressed();
+    QCOMPARE(keys.count(), 4);
+    QCOMPARE(keys.last().at(0).toInt(), 0x5C);
+    QCOMPARE(keys.last().at(1).toBool(), false);
+}
+
+// Win+L = 只锁本机、不误锁远端：Win 被捕获按住时按 L，L 按下 / 抬起都不外发；
+// 松开 Win 后 L 恢复正常转发（且不会带着「按下没记过」的残账）。
+void TestRenderer::rawWinSuppressesLForwardingWhileWinHeld()
+{
+    lanrdp::ScreenRenderer renderer;
+    primeRenderer(renderer);
+
+    QSignalSpy keys(&renderer, &lanrdp::ScreenRenderer::keyChanged);
+    auto sendL = [&renderer](bool press) {
+        QKeyEvent ev(press ? QEvent::KeyPress : QEvent::KeyRelease, Qt::Key_L, Qt::NoModifier);
+        QCoreApplication::sendEvent(&renderer, &ev);
+    };
+
+    // 基线：没按 Win 时 L 正常转发
+    sendL(true);
+    sendL(false);
+    QCOMPARE(keys.count(), 2);
+    keys.clear();
+
+    // 左 Win 被捕获按住 → L 按下 / 抬起全部不外发
+    QVERIFY(renderer.handleRawKey(0x5B, true, true));
+    QCOMPARE(keys.count(), 1);
+    keys.clear();
+    sendL(true);
+    sendL(false);
+    QCOMPARE(keys.count(), 0);
+
+    // 松开 Win：补发 Win 抬起，L 恢复转发
+    QVERIFY(renderer.handleRawKey(0x5B, true, false));
+    QCOMPARE(keys.count(), 1);
+    keys.clear();
+    sendL(true);
+    sendL(false);
+    QCOMPARE(keys.count(), 2);
+    QCOMPARE(keys.at(0).at(0).toInt(), 0x4C);
+    QCOMPARE(keys.at(0).at(1).toBool(), true);
+    QCOMPARE(keys.at(1).at(1).toBool(), false);
+    keys.clear();
+
+    // 右 Win 同样吞 L；且「按住 Win 时关开关 / 失焦」补发抬起后 L 不再被吞
+    QVERIFY(renderer.handleRawKey(0x5C, true, true));
+    keys.clear();
+    sendL(true);
+    QCOMPARE(keys.count(), 0);
+    renderer.releaseAllPressed();   // 补发右 Win 抬起
+    QCOMPARE(keys.count(), 1);
+    QCOMPARE(keys.at(0).at(0).toInt(), 0x5C);
+    QCOMPARE(keys.at(0).at(1).toBool(), false);
+    keys.clear();
+    sendL(true);
+    sendL(false);
+    QCOMPARE(keys.count(), 2);
+
+    // L 先被按住、再按 Win：L 的那笔按下已在账上，抬起仍要外发（不能把远端 L 卡住）
+    keys.clear();
+    sendL(true);   // 先按住 L（此时没按 Win，正常记账并外发）
+    QCOMPARE(keys.count(), 1);
+    QVERIFY(renderer.handleRawKey(0x5B, true, true));
+    keys.clear();
+    sendL(false);  // 再抬 L：Win 虽按住，但 L 已在账上，必须外发
+    QCOMPARE(keys.count(), 1);
+    QCOMPARE(keys.at(0).at(0).toInt(), 0x4C);
+    QCOMPARE(keys.at(0).at(1).toBool(), false);
 }
 
 void TestRenderer::releaseAllPressedIsIdempotent()

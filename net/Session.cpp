@@ -95,17 +95,6 @@ void Session::onReadyRead()
         hasRx_ = true;
     }
 
-    // 兜底：即使 Frame::tryParse 因为将来加入新的长度语义而
-    // 放宽了校验，这里也独立设一道门槛 —— 接收缓冲不得无界增长。
-    // 门槛用当前生效的入站上限（握手期更低），而不是写死的总上限。
-    if (rxbuf_.size() - readOffset_
-        > qsizetype(maxIncomingPayload_) + qsizetype(kHeaderSize)) {
-        rxbuf_.clear();
-        readOffset_ = 0;
-        socket_->disconnectFromHost();
-        return;
-    }
-
     parseBufferedFrames();
 }
 
@@ -146,6 +135,22 @@ void Session::parseBufferedFrames()
             rxbuf_.clear();
             readOffset_ = 0;
             socket_->disconnectFromHost();
+        }
+
+        if (st == ParseStatus::Incomplete) {
+            // 兜底：即使 Frame::tryParse 将来放宽长度语义，接收缓冲也不得
+            // 无界增长。只对「首个不完整帧的待收字节」设门槛（此刻缓冲里
+            // 前面完整帧都已消费）；不能用「整个未消费缓冲」比较 —— 大量
+            // 合法完整小帧的洪峰或单轮预算耗尽尚未排完时会被误判流损坏。
+            // 门槛用当前生效的入站上限（握手期更低），不写死总上限。
+            // ⚠️ 现有 tryParse 下 Incomplete 已保证 avail < kHeaderSize + len
+            // ≤ 本门槛，这里是独立于 tryParse 的第二道门，别当死代码删掉。
+            if (rxbuf_.size() - readOffset_
+                > qsizetype(maxIncomingPayload_) + qsizetype(kHeaderSize)) {
+                rxbuf_.clear();
+                readOffset_ = 0;
+                socket_->disconnectFromHost();
+            }
         }
 
         break; // Incomplete：等更多字节 / Invalid：已请求断开

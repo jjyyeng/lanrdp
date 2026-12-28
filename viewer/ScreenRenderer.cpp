@@ -620,6 +620,53 @@ void ScreenRenderer::wheelEvent(QWheelEvent *event)
     event->accept();
 }
 
+// 按下落地（Qt 事件路径与 raw-key 路径共用）。
+// 修饰键（Win / Ctrl / Alt / Shift）只按下 / 抬起各发一次，不进连发定时器
+//（见 isModifierVk）—— 钩子吞掉 Win 后一样走这里，不能另开一条不带门控的捷径。
+void ScreenRenderer::pressKey(std::uint16_t vk, bool extended)
+{
+    const std::uint32_t token = pressedKeyToken(vk, extended);
+    pressedKeys_.insert(token);
+    emit keyChanged(static_cast<int>(vk), true, extended);
+    if (!isModifierVk(vk))
+        beginKeyRepeat(token, vk, extended);
+}
+
+bool ScreenRenderer::winKeyHeld() const
+{
+    for (const std::uint32_t token : pressedKeys_) {
+        const std::uint16_t v = pressedKeyVk(token);
+        if (v == 0x5Bu || v == 0x5Cu)   // VK_LWIN / VK_RWIN
+            return true;
+    }
+    return false;
+}
+
+bool ScreenRenderer::handleRawKey(std::uint16_t vk, bool extended, bool pressed)
+{
+    if (vk == 0)
+        return false;
+
+    const std::uint32_t token = pressedKeyToken(vk, extended);
+
+    if (!pressed) {
+        // 抬起不受门控（与 Qt 路径一致）；但要先确认这笔按下是我们记过的。
+        if (!pressedKeys_.contains(token))
+            return false;
+        pressedKeys_.remove(token);
+        if (token == repeatToken_)
+            stopKeyRepeat();
+        emit keyChanged(static_cast<int>(vk), false, extended);
+        return true;
+    }
+
+    if (!inputEnabled_)
+        return false;
+
+    pressKey(vk, extended);
+    return true;
+}
+
 bool ScreenRenderer::handleKeyEvent(QKeyEvent *event, bool pressed)
 {
     // Windows 桌面版 Qt 在系统自动重复时，会在每个重复 KeyPress 之前补发一个
@@ -678,17 +725,20 @@ bool ScreenRenderer::handleKeyEvent(QKeyEvent *event, bool pressed)
     if (vk == 0)
         return false;
 
+    // Win+L（只锁本机、不误锁远端）：Win 被捕获按住期间按 L 时，本机锁屏由系统在
+    // 更底层直接完成（钩子拦不住，2026-12-28 真机实证），但这里不能再把 L 转发给
+    // 被控端 —— 否则远端也一起锁屏、画面断流。L 只在本机消费，按下 / 抬起均不记账、
+    // 不发 keyChanged（未记账的抬起走上面「没记过的抬起」分支，同样不会外发）。
+    if (vk == 0x4Cu && winKeyHeld())   // 0x4C = VK_L（与 Qt::Key_L 映射一致）
+        return true;
+
     // 系统 autoRepeat 按下：吞掉，不再直接转发 —— 连发统一由本控件的重复定时器
     // 驱动（不依赖系统是否送 autoRepeat 事件、速率也不随控制端键盘设置漂移；
     // 同时转发会和定时器叠成双倍）。
     if (event->isAutoRepeat())
         return true;
 
-    pressedKeys_.insert(token);
-    emit keyChanged(static_cast<int>(vk), true, map.extended);
-    // 修饰键只按下 / 抬起各发一次，不进连发定时器（见 isModifierVk）。
-    if (!isModifierVk(vk))
-        beginKeyRepeat(token, vk, map.extended);
+    pressKey(vk, map.extended);
     return true;
 }
 

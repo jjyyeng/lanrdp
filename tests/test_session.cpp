@@ -29,6 +29,8 @@ private slots:
     void manySmallFramesInOneWriteAllDispatched();
     // 入站载荷上限：刚好等于上限能收，+1 按流损坏断开
     void incomingPayloadLimitHonorsBoundary();
+    // L6：合法小帧洪峰（总量超入站上限）不得被兜底误判成流损坏
+    void burstOfSmallFramesTotalOverLimitStaysConnected();
 };
 
 void TestSession::loopbackDeliversOneFrame()
@@ -395,6 +397,45 @@ void TestSession::incomingPayloadLimitHonorsBoundary()
     client.flush();
     QTRY_VERIFY_WITH_TIMEOUT(serverSide->state() != QAbstractSocket::ConnectedState, 3000);
     QCOMPARE(received.size(), 1);   // 超限帧不得派发
+}
+
+// L6：兜底门槛只该看「首个不完整帧的待收字节」，不能拿整个未消费缓冲去比 ——
+// 合法小帧洪峰总量越线（或单轮预算耗尽尚未排完）时旧实现会误判流损坏而断连。
+// 压低入站上限到 64 B，再用 20 个 16 B 载荷的小帧（共 480 B）一次性写入复现。
+void TestSession::burstOfSmallFramesTotalOverLimitStaysConnected()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+    QTcpSocket client;
+    client.connectToHost(QHostAddress::LocalHost, server.serverPort());
+    QVERIFY(client.waitForConnected(3000));
+    QVERIFY(server.waitForNewConnection(3000));
+
+    QTcpSocket *serverSide = server.nextPendingConnection();
+    QVERIFY(serverSide != nullptr);
+
+    lanrdp::Session session(serverSide);
+    session.setMaxIncomingPayload(64);
+
+    QVector<lanrdp::Frame> received;
+    QObject::connect(&session, &lanrdp::Session::frameReceived,
+                     [&received](const lanrdp::Frame &f) { received.append(f); });
+
+    constexpr int kCount = 20;
+    QByteArray all;
+    for (int i = 0; i < kCount; ++i) {
+        lanrdp::Frame f;
+        f.type    = 0x02;
+        f.payload = QByteArray(16, char('a' + i % 26));
+        all.append(f.serialize());
+    }
+    client.write(all);
+    QVERIFY(client.waitForBytesWritten(3000));
+
+    // 全部派发且连接保持（旧实现：首包读满 480 B → 超 72 B 门槛 → 清缓冲断连）
+    QTRY_COMPARE(received.size(), kCount);
+    QCOMPARE(serverSide->state(), QAbstractSocket::ConnectedState);
 }
 
 QTEST_GUILESS_MAIN(TestSession)

@@ -56,6 +56,14 @@ public:
     void setInputEnabled(bool enabled);
     bool inputEnabled() const { return inputEnabled_; }
 
+    // 低级键盘钩子（K-1）转发的 raw-key 入口：绕过 QKeyEvent 的 Qt 键位映射，直接给
+    // (vk, extended, pressed)。走与普通按键**同一套**记账 / 门控 / 连发规则：
+    //   · 按下：受 inputEnabled_ 门控，记入 pressedKeys_ 并发 keyChanged；
+    //   · 抬起：不受门控 —— 只要集合里有这笔就销账并补发，没记过则忽略（不凭空造事件）。
+    // 返回 true 表示真的发出了一次键事件。目前只有左右 Win 经这里进来（钩子吞掉后
+    // Qt 收不到该键的 QKeyEvent，若不共享 pressedKeys_，关开关 / 失焦时补发不出抬起）。
+    bool handleRawKey(std::uint16_t vk, bool extended, bool pressed);
+
     // 未启用键鼠、且已有画面时，画面中央会画一层「键鼠控制未启用 · 点此开启」。
     // 本查询返回「此刻该提示是否在显示」（没有画面 / 已启用时恒为 false）。
     // 抽成函数是因为提示是画出来的（paintEvent），测试没法直接查一个 QPainter 结果。
@@ -169,6 +177,13 @@ protected:
 private:
     // 返回 true 表示已消费该事件（无论是否真的产生了远程事件）。
     bool handleKeyEvent(QKeyEvent *event, bool pressed);
+
+    // 按下落地（Qt 路径与 raw-key 路径共用）：记账 → 发 keyChanged → 非修饰键起连发。
+    void pressKey(std::uint16_t vk, bool extended);
+
+    // Win 是否正被捕获按住（按下集合里有左 / 右 Win）—— Win+L 判据：本机锁屏
+    // 由系统在更底层处理，拦不住；但 L 不能再转发给被控端，否则远端也一起锁。
+    bool winKeyHeld() const;
 
     // 长按重复：记下当前要连发的复合键并启动起始延迟；stopKeyRepeat 清状态并停表。
     void beginKeyRepeat(std::uint32_t token, std::uint16_t vk, bool extended);

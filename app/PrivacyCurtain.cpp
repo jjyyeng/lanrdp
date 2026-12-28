@@ -83,7 +83,7 @@ void PrivacyCurtain::paintEvent(QPaintEvent *event)
     // 写在提示下面一行，免得机主以为「只是自己看不见」。
     painter.drawText(hintRect.translated(0, unit * 2),
                      Qt::AlignHCenter | Qt::AlignVCenter,
-                     tr("对方画面已定格，操作权已收回"));
+                     tr("对方画面已黑屏，操作权已收回"));
 }
 
 void PrivacyCurtain::mousePressEvent(QMouseEvent *event)

@@ -24,6 +24,7 @@ Host    SendInput injection ←────────────────�
 - Monitor switching: when the host has several displays, pick which one to stream from the floating bar (one at a time; requires the input token)
 - Remote cursor: shows the host's pointer shape and position
 - Send text: delivers a block of text straight into the focused field on the host (up to 4096 UTF-16 code units), for when an IME cannot type remotely
+- Win keys (left / right) are captured on the viewer and sent to the host without opening the local Start menu (toggle under Settings, on by default; no key repeat)
 - Automatic reconnect with backoff, heartbeat dead-peer detection, and automatic recovery when DXGI capture fails (UAC, lock screen, resolution change)
 
 **Files and clipboard**
@@ -133,7 +134,7 @@ Frame = Magic[2]='LR'(0x4C52) | Version[1]=11 | Type[1] | PayloadLen[4 LE] | Pay
 | Multiple monitors | Switching is supported (one monitor encoded at a time, no stitching or parallel streams); switching requires the input token |
 | One-way audio | Hear the host's system sound only; no microphone / two-way / per-stream volume |
 | Clipboard | Text and file lists sync; images and HTML are not synced |
-| Input methods | Key events do not compose through an IME — use **Send text** for Chinese and the like. `Ctrl+Alt+Del` and mouse side buttons are unsupported; `Alt+Tab` is not sent to the host |
+| Input methods | Key events do not compose through an IME — use **Send text** for Chinese and the like. `Ctrl+Alt+Del` and mouse side buttons are unsupported; `Alt+Tab` is not sent to the host (Win-key capture only swallows left / right Win). Win keys are captured on the viewer by default and sent to the host without opening the local Start menu (toggle "Capture the Win key (do not open the local Start menu)" under Settings; active only while the window is in front with focus on the picture and remote input enabled; switching to another program restores local behaviour; falls back to local behaviour with a one-time log and status-bar notice when an elevated / UAC window is in front or the hook fails to install). `Win+L` still locks the local machine (a Windows secure key the hook cannot block), but L pressed while Win is captured is not forwarded, so the host is not locked |
 | Token and input switch | Both are needed: hold the input token and enable "Remote mouse and keyboard" under Settings |
 | Receive limits | 4 GiB per file and 8 GiB successfully received per control connection by default (compile-time constants, 0 = unlimited); over-limit or low-disk files are rejected before creation |
 | Same version required | Update both ends together; equal version numbers do not imply equal builds — compare exe md5 first |

@@ -4,649 +4,654 @@
 <context>
     <name>MainWindow</name>
     <message>
-        <location filename="../app/MainWindow.cpp" line="294"/>
+        <location filename="../app/MainWindow.cpp" line="307"/>
         <source>本机音频输出不可用，听不到对方的声音</source>
         <translation>Audio output is unavailable on this computer.</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="346"/>
+        <location filename="../app/MainWindow.cpp" line="359"/>
         <source>接收中：%1</source>
         <translation>Receiving: %1</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="347"/>
-        <location filename="../app/MainWindow.cpp" line="2175"/>
-        <location filename="../app/MainWindow.cpp" line="3688"/>
+        <location filename="../app/MainWindow.cpp" line="360"/>
+        <location filename="../app/MainWindow.cpp" line="2198"/>
+        <location filename="../app/MainWindow.cpp" line="3811"/>
         <source>接收中</source>
         <translation>Receiving</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="359"/>
-        <location filename="../app/MainWindow.cpp" line="2188"/>
+        <location filename="../app/MainWindow.cpp" line="372"/>
+        <location filename="../app/MainWindow.cpp" line="2211"/>
         <source>接收中 %1 / %2 (%3%)</source>
         <translation>Receiving %1 / %2 (%3%)</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="383"/>
+        <location filename="../app/MainWindow.cpp" line="396"/>
         <source>文件接收失败</source>
         <translation>File transfer failed</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="419"/>
-        <location filename="../app/MainWindow.cpp" line="2254"/>
+        <location filename="../app/MainWindow.cpp" line="432"/>
+        <location filename="../app/MainWindow.cpp" line="2277"/>
         <source>文件已发送：%1</source>
         <translation>File sent: %1</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="429"/>
+        <location filename="../app/MainWindow.cpp" line="442"/>
         <source>发送文件失败</source>
         <translation>Could not send the file</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="479"/>
+        <location filename="../app/MainWindow.cpp" line="492"/>
         <source>日志写不进文件（不影响使用）：%1</source>
         <translation>Cannot write the log file (not fatal): %1</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="623"/>
-        <location filename="../app/MainWindow.cpp" line="1596"/>
+        <location filename="../app/MainWindow.cpp" line="642"/>
+        <location filename="../app/MainWindow.cpp" line="1616"/>
         <source>就绪</source>
         <translation>Ready</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="634"/>
-        <location filename="../app/MainWindow.cpp" line="1580"/>
+        <location filename="../app/MainWindow.cpp" line="653"/>
+        <location filename="../app/MainWindow.cpp" line="1600"/>
         <source>正在接收对方发送的文件。
 完成后将自动校验文件完整性。</source>
         <translation>Receiving a file from the remote computer.
 The file is verified when the transfer completes.</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="643"/>
-        <location filename="../app/MainWindow.cpp" line="1584"/>
+        <location filename="../app/MainWindow.cpp" line="662"/>
+        <location filename="../app/MainWindow.cpp" line="1604"/>
         <source>正在向对方发送文件。
 也可以将文件拖入画面发送。</source>
         <translation>Sending a file to the remote computer.
 You can also drag a file onto the screen to send it.</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1065"/>
-        <location filename="../app/MainWindow.cpp" line="1539"/>
+        <location filename="../app/MainWindow.cpp" line="1085"/>
+        <location filename="../app/MainWindow.cpp" line="1559"/>
         <location filename="../tests/test_i18n.cpp" line="139"/>
         <location filename="../tests/test_i18n.cpp" line="151"/>
         <source>被控</source>
         <translation>Hosting</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1067"/>
-        <location filename="../app/MainWindow.cpp" line="1128"/>
+        <location filename="../app/MainWindow.cpp" line="1087"/>
+        <location filename="../app/MainWindow.cpp" line="1148"/>
         <source>开始监听…</source>
         <translation>Start listening…</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1070"/>
-        <location filename="../app/MainWindow.cpp" line="1134"/>
+        <location filename="../app/MainWindow.cpp" line="1090"/>
+        <location filename="../app/MainWindow.cpp" line="1154"/>
         <source>本机开始等待连接：先确认端口和口令，再开始监听</source>
         <translation>Wait for incoming connections: confirm the port and password first</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1078"/>
-        <location filename="../app/MainWindow.cpp" line="1137"/>
-        <location filename="../app/MainWindow.cpp" line="2686"/>
+        <location filename="../app/MainWindow.cpp" line="1098"/>
+        <location filename="../app/MainWindow.cpp" line="1157"/>
+        <location filename="../app/MainWindow.cpp" line="2808"/>
         <source>收回操作权</source>
         <translation>Take back control</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1080"/>
+        <location filename="../app/MainWindow.cpp" line="1100"/>
         <source>立刻收回对方对本机的键鼠控制并保持锁定；再点一次恢复。锁定不影响文件传输</source>
         <translation>Immediately revoke remote keyboard and mouse control over this computer and keep it locked; click again to restore. Locking does not affect file transfer</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1088"/>
-        <location filename="../app/MainWindow.cpp" line="1557"/>
+        <location filename="../app/MainWindow.cpp" line="1108"/>
+        <location filename="../app/MainWindow.cpp" line="1577"/>
         <source>发送文件…</source>
         <translation>Send file…</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1090"/>
-        <location filename="../app/MainWindow.cpp" line="1558"/>
+        <location filename="../app/MainWindow.cpp" line="1110"/>
+        <location filename="../app/MainWindow.cpp" line="1578"/>
         <source>把文件发给正在操作本机的对方；文件保存到对方的接收目录，完成后自动校验完整性</source>
         <translation>Send files to the person currently controlling this computer; they are saved in their receive folder and verified when done.</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1127"/>
+        <location filename="../app/MainWindow.cpp" line="1130"/>
+        <location filename="../app/MainWindow.cpp" line="1163"/>
+        <source>立刻让本机屏幕与对方画面变黑、收回操作权；再点一次恢复（%1）</source>
+        <translation>Black out this screen and the remote view, and take back input control; click again to restore (%1)</translation>
+    </message>
+    <message>
+        <location filename="../app/MainWindow.cpp" line="1147"/>
         <source>停止监听</source>
         <translation>Stop listening</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1136"/>
-        <location filename="../app/MainWindow.cpp" line="2694"/>
+        <location filename="../app/MainWindow.cpp" line="1156"/>
+        <location filename="../app/MainWindow.cpp" line="2816"/>
         <source>恢复操作</source>
         <translation>Restore control</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1218"/>
+        <location filename="../app/MainWindow.cpp" line="1238"/>
         <source>选择要看的屏幕：共 %1 块，当前是第 %2 块</source>
         <translation>Choose the screen to view: %1 screen(s), currently screen %2</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1234"/>
+        <location filename="../app/MainWindow.cpp" line="1254"/>
         <source>第 %1 格（未连接）</source>
         <translation>Panel %1 (not connected)</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1236"/>
+        <location filename="../app/MainWindow.cpp" line="1256"/>
         <source>未连接</source>
         <translation>Not connected</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1241"/>
+        <location filename="../app/MainWindow.cpp" line="1261"/>
         <source>（正在重连…）</source>
         <translation> (reconnecting…)</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1242"/>
+        <location filename="../app/MainWindow.cpp" line="1262"/>
         <source>（已断开）</source>
         <translation> (disconnected)</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1256"/>
+        <location filename="../app/MainWindow.cpp" line="1276"/>
         <source>等待远程画面…</source>
         <translation>Waiting for the remote screen…</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1274"/>
+        <location filename="../app/MainWindow.cpp" line="1294"/>
         <source>连接已断开，正在自动重连…
 （条上可【重连】立刻再试，或【关闭】这一格）</source>
         <translation>Connection lost, reconnecting automatically…
 (use [Reconnect] on the bar to retry now, or [Close] this panel)</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1275"/>
+        <location filename="../app/MainWindow.cpp" line="1295"/>
         <source>已断开：画面停在最后一帧
 （条上可【重连】或【关闭】这一格）</source>
         <translation>Disconnected: showing the last frame
 (use [Reconnect] or [Close] on the bar)</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1335"/>
-        <location filename="../app/MainWindow.cpp" line="1541"/>
+        <location filename="../app/MainWindow.cpp" line="1355"/>
+        <location filename="../app/MainWindow.cpp" line="1561"/>
         <source>视图</source>
         <translation>View</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1348"/>
-        <location filename="../app/MainWindow.cpp" line="1543"/>
+        <location filename="../app/MainWindow.cpp" line="1368"/>
+        <location filename="../app/MainWindow.cpp" line="1563"/>
         <source>设置</source>
         <translation>Settings</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1349"/>
-        <location filename="../app/MainWindow.cpp" line="1553"/>
+        <location filename="../app/MainWindow.cpp" line="1369"/>
+        <location filename="../app/MainWindow.cpp" line="1573"/>
         <source>设置…</source>
         <translation>Settings…</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2209"/>
+        <location filename="../app/MainWindow.cpp" line="2232"/>
         <source>接收文件失败</source>
         <translation>Could not receive the file</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3242"/>
+        <location filename="../app/MainWindow.cpp" line="3364"/>
         <source>先开始监听，再发文件</source>
         <translation>Start listening before sending files</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3500"/>
+        <location filename="../app/MainWindow.cpp" line="3623"/>
         <source>剪贴板里有 %1 个文件，可以发给对方</source>
         <translation>%1 file(s) in the clipboard — ready to send</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3516"/>
+        <location filename="../app/MainWindow.cpp" line="3639"/>
         <source>正在把 %1 个文件发给对方</source>
         <translation>Sending %1 file(s) to the other computer</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3757"/>
+        <location filename="../app/MainWindow.cpp" line="3880"/>
         <source>已开启对方的声音</source>
         <translation>Remote audio on</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3757"/>
+        <location filename="../app/MainWindow.cpp" line="3880"/>
         <source>已关闭对方的声音</source>
         <translation>Remote audio off</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3771"/>
+        <location filename="../app/MainWindow.cpp" line="3894"/>
         <source>已开启剪贴板同步</source>
         <translation>Clipboard sync enabled</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3771"/>
+        <location filename="../app/MainWindow.cpp" line="3894"/>
         <source>已关闭剪贴板同步</source>
         <translation>Clipboard sync disabled</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1352"/>
-        <location filename="../app/MainWindow.cpp" line="1554"/>
+        <location filename="../app/MainWindow.cpp" line="1372"/>
+        <location filename="../app/MainWindow.cpp" line="1574"/>
         <source>连接、窗口与控制选项</source>
         <translation>Connection, window and control options</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="503"/>
+        <location filename="../app/MainWindow.cpp" line="516"/>
         <source>已勾选开机自动等待连接，但还没有保存口令</source>
         <translation>Auto-listen on start is enabled, but no password is saved yet</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1367"/>
-        <location filename="../app/MainWindow.cpp" line="1475"/>
+        <location filename="../app/MainWindow.cpp" line="1387"/>
+        <location filename="../app/MainWindow.cpp" line="1495"/>
         <source>外观</source>
         <translation>Appearance</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1383"/>
-        <location filename="../app/MainWindow.cpp" line="1479"/>
+        <location filename="../app/MainWindow.cpp" line="1403"/>
+        <location filename="../app/MainWindow.cpp" line="1499"/>
         <source>深色</source>
         <translation>Dark</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1385"/>
-        <location filename="../app/MainWindow.cpp" line="1484"/>
+        <location filename="../app/MainWindow.cpp" line="1405"/>
+        <location filename="../app/MainWindow.cpp" line="1504"/>
         <source>浅色</source>
         <translation>Light</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1387"/>
-        <location filename="../app/MainWindow.cpp" line="1480"/>
+        <location filename="../app/MainWindow.cpp" line="1407"/>
+        <location filename="../app/MainWindow.cpp" line="1500"/>
         <source>深色外观：暗底浅字，适合长时间盯画面</source>
         <translation>Dark appearance: light text on dark, easier on the eyes over long sessions</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1388"/>
-        <location filename="../app/MainWindow.cpp" line="1485"/>
+        <location filename="../app/MainWindow.cpp" line="1408"/>
+        <location filename="../app/MainWindow.cpp" line="1505"/>
         <source>浅色外观：亮底深字，适合白天或明亮的房间</source>
         <translation>Light appearance: dark text on light, suits daytime or bright rooms</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1400"/>
-        <location filename="../app/MainWindow.cpp" line="1437"/>
+        <location filename="../app/MainWindow.cpp" line="1420"/>
+        <location filename="../app/MainWindow.cpp" line="1457"/>
         <source>语言</source>
         <translation>Language</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1416"/>
+        <location filename="../app/MainWindow.cpp" line="1436"/>
         <source>跟随系统</source>
         <translation>Follow system</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1459"/>
+        <location filename="../app/MainWindow.cpp" line="1479"/>
         <source>界面语言未能切换：程序内没有英文翻译资源</source>
         <translation>Could not switch the interface language: this build has no English translation</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1659"/>
+        <location filename="../app/MainWindow.cpp" line="1681"/>
         <source>仍在后台运行</source>
         <translation>Still running in the background</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1660"/>
+        <location filename="../app/MainWindow.cpp" line="1682"/>
         <source>图标可能收在任务栏右下角的隐藏图标里，双击它即可恢复窗口。</source>
         <translation>The icon may be in the hidden-icons area of the taskbar; double-click it to restore the window.</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1682"/>
+        <location filename="../app/MainWindow.cpp" line="1704"/>
         <source>仍在后台共享</source>
         <translation>Still sharing in the background</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1684"/>
+        <location filename="../app/MainWindow.cpp" line="1706"/>
         <source>还在等待同事连接。要彻底退出，请在托盘图标上选【退出】。</source>
         <translation>Still waiting for someone to connect. To quit completely, choose [Quit] on the tray icon.</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1685"/>
+        <location filename="../app/MainWindow.cpp" line="1707"/>
         <source>同事仍能看到本机画面。要彻底停止，请在托盘图标上选【停止共享】或【退出】。</source>
         <translation>Others can still see this screen. To stop completely, choose [Stop sharing] or [Quit] on the tray icon.</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1754"/>
+        <location filename="../app/MainWindow.cpp" line="1776"/>
         <source>请先在【开始监听…】里保存口令，再开启这一项</source>
         <translation>Save a password in Start listening… first, then turn this on</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1762"/>
+        <location filename="../app/MainWindow.cpp" line="1784"/>
         <source>开机自启未能开启：%1</source>
         <translation>Could not enable auto-start: %1</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1763"/>
+        <location filename="../app/MainWindow.cpp" line="1785"/>
         <source>开机自启未能关闭：%1</source>
         <translation>Could not disable auto-start: %1</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2110"/>
+        <location filename="../app/MainWindow.cpp" line="2132"/>
         <source>已连接，等待画面…</source>
         <translation>Connected, waiting for the screen…</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="396"/>
-        <location filename="../app/MainWindow.cpp" line="2226"/>
+        <location filename="../app/MainWindow.cpp" line="409"/>
+        <location filename="../app/MainWindow.cpp" line="2249"/>
         <source>发送中：%1</source>
         <translation>Sending: %1</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="373"/>
+        <location filename="../app/MainWindow.cpp" line="386"/>
         <source>文件接收完成：%1（已保存到 %2）</source>
         <translation>File received: %1 (saved to %2)</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="375"/>
-        <location filename="../app/MainWindow.cpp" line="2201"/>
+        <location filename="../app/MainWindow.cpp" line="388"/>
+        <location filename="../app/MainWindow.cpp" line="2224"/>
         <source>收到文件</source>
         <translation>File received</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="376"/>
-        <location filename="../app/MainWindow.cpp" line="2202"/>
+        <location filename="../app/MainWindow.cpp" line="389"/>
+        <location filename="../app/MainWindow.cpp" line="2225"/>
         <source>%1 已保存到 %2</source>
         <translation>%1 saved to %2</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="380"/>
-        <location filename="../app/MainWindow.cpp" line="2206"/>
+        <location filename="../app/MainWindow.cpp" line="393"/>
+        <location filename="../app/MainWindow.cpp" line="2229"/>
         <source>对方取消了文件发送</source>
         <translation>The other computer cancelled the file transfer</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="397"/>
-        <location filename="../app/MainWindow.cpp" line="2227"/>
+        <location filename="../app/MainWindow.cpp" line="410"/>
+        <location filename="../app/MainWindow.cpp" line="2250"/>
         <source>发送中</source>
         <translation>Sending</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="406"/>
-        <location filename="../app/MainWindow.cpp" line="2240"/>
+        <location filename="../app/MainWindow.cpp" line="419"/>
+        <location filename="../app/MainWindow.cpp" line="2263"/>
         <source>发送中 %1 / %2 (%3%)</source>
         <translation>Sending %1 / %2 (%3%)</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="426"/>
-        <location filename="../app/MainWindow.cpp" line="2257"/>
+        <location filename="../app/MainWindow.cpp" line="439"/>
+        <location filename="../app/MainWindow.cpp" line="2280"/>
         <source>已取消发送文件</source>
         <translation>File sending cancelled</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="651"/>
-        <location filename="../app/MainWindow.cpp" line="1588"/>
+        <location filename="../app/MainWindow.cpp" line="670"/>
+        <location filename="../app/MainWindow.cpp" line="1608"/>
         <source>取消</source>
         <translation>Cancel</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="653"/>
-        <location filename="../app/MainWindow.cpp" line="1589"/>
+        <location filename="../app/MainWindow.cpp" line="672"/>
+        <location filename="../app/MainWindow.cpp" line="1609"/>
         <source>取消正在发送的文件（这一批里还没发的也不再发）。
 对方正在接收的那半截文件会立刻被清理。</source>
         <translation>Cancel the file being sent (the rest of this batch will not be sent either).
 The partially received file on the other computer will be cleaned up immediately.</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1097"/>
-        <location filename="../app/MainWindow.cpp" line="1562"/>
+        <location filename="../app/MainWindow.cpp" line="1117"/>
+        <location filename="../app/MainWindow.cpp" line="1582"/>
         <source>打开接收目录</source>
         <translation>Open Receive Folder</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1099"/>
-        <location filename="../app/MainWindow.cpp" line="1563"/>
+        <location filename="../app/MainWindow.cpp" line="1119"/>
+        <location filename="../app/MainWindow.cpp" line="1583"/>
         <source>在资源管理器中打开接收目录，查看对方发来的文件</source>
         <translation>Open the receive folder in File Explorer to see files sent by the other computer</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1107"/>
-        <location filename="../app/MainWindow.cpp" line="1141"/>
+        <location filename="../app/MainWindow.cpp" line="1127"/>
+        <location filename="../app/MainWindow.cpp" line="1161"/>
         <source>隐私遮挡</source>
         <translation>&quot;Privacy curtain&quot;</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1110"/>
-        <location filename="../app/MainWindow.cpp" line="1143"/>
-        <source>立刻让本机屏幕变黑、定格对方画面并收回操作权；再点一次恢复（%1）</source>
-        <translation>&quot;Black out this screen, freeze the remote view and take back input control; click again to restore (%1)&quot;</translation>
-    </message>
-    <message>
-        <location filename="../app/MainWindow.cpp" line="1132"/>
+        <location filename="../app/MainWindow.cpp" line="1152"/>
         <source>停止监听：断开所有已连接的控制端，本机不再接受新连接（急停热键 %1）</source>
         <translation>&quot;Stop listening: disconnect every controller and refuse new connections (panic hotkey %1)&quot;</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1140"/>
+        <location filename="../app/MainWindow.cpp" line="1160"/>
         <source>取消遮挡</source>
         <translation>&quot;Remove curtain&quot;</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1320"/>
-        <location filename="../app/MainWindow.cpp" line="1549"/>
+        <location filename="../app/MainWindow.cpp" line="1340"/>
+        <location filename="../app/MainWindow.cpp" line="1569"/>
         <source>悬浮操作条已在【设置…】里隐藏；取消勾选「隐藏悬浮操作条」即可恢复</source>
         <translation>Overlay bar is hidden in Settings…; uncheck Hide overlay bar there to restore it</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1321"/>
-        <location filename="../app/MainWindow.cpp" line="1550"/>
+        <location filename="../app/MainWindow.cpp" line="1341"/>
+        <location filename="../app/MainWindow.cpp" line="1570"/>
         <source>勾选后悬浮操作条始终显示；取消勾选后鼠标移到画面顶部才显示（Ctrl+L）</source>
         <translation>Keep the overlay bar always visible; when unchecked, it appears only when the pointer moves to the top of the screen (Ctrl+L)</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1337"/>
-        <location filename="../app/MainWindow.cpp" line="1546"/>
+        <location filename="../app/MainWindow.cpp" line="1357"/>
+        <location filename="../app/MainWindow.cpp" line="1566"/>
         <source>悬浮操作条常显</source>
         <translation>Always show overlay bar</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="1570"/>
+        <location filename="../app/MainWindow.cpp" line="1590"/>
         <source>已遮挡</source>
         <translation>&quot;Curtain on&quot;</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2090"/>
+        <location filename="../app/MainWindow.cpp" line="2112"/>
         <source>操作权申请被拒：对方已锁定操作，或正有其他人操作</source>
         <translation>Input control request declined: the other side has locked input, or someone else is already in control</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2097"/>
+        <location filename="../app/MainWindow.cpp" line="2119"/>
         <source>切换屏幕未生效：需要操作权，或该屏已不可用</source>
         <translation>Screen switch did not take effect: control is required, or that screen is no longer available</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2199"/>
+        <location filename="../app/MainWindow.cpp" line="2222"/>
         <source>收到对方的文件：%1（已保存到 %2）</source>
         <translation>File from the other computer: %1 (saved to %2)</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2260"/>
+        <location filename="../app/MainWindow.cpp" line="2283"/>
         <source>文件发送失败</source>
         <translation>File send failed</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2358"/>
+        <location filename="../app/MainWindow.cpp" line="2381"/>
         <source>本机已在监听（先停止监听才能修改参数）</source>
         <translation>Already listening (stop listening to change the settings)</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2664"/>
-        <location filename="../app/MainWindow.cpp" line="2852"/>
+        <location filename="../app/MainWindow.cpp" line="2605"/>
+        <source>无法捕获 Win 键：本机开始菜单仍会弹出</source>
+        <translation>Cannot capture the Win key: the local Start menu will still open</translation>
+    </message>
+    <message>
+        <location filename="../app/MainWindow.cpp" line="2786"/>
+        <location filename="../app/MainWindow.cpp" line="2974"/>
         <source>暂无控制端连接</source>
         <translation>No viewers connected</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2669"/>
+        <location filename="../app/MainWindow.cpp" line="2791"/>
         <source>● %1（可操作本机）</source>
         <translation>● %1 (has control)</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2671"/>
+        <location filename="../app/MainWindow.cpp" line="2793"/>
         <source>踢出该控制端</source>
         <translation>Disconnect this viewer</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2695"/>
+        <location filename="../app/MainWindow.cpp" line="2817"/>
         <source>收回操作权并锁定</source>
         <translation>Take back control and lock</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2721"/>
+        <location filename="../app/MainWindow.cpp" line="2843"/>
         <source>屏 %1 · %2×%3</source>
         <translation>Screen %1 · %2×%3</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2726"/>
+        <location filename="../app/MainWindow.cpp" line="2848"/>
         <source> · 主屏</source>
         <translation> · primary</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2744"/>
+        <location filename="../app/MainWindow.cpp" line="2866"/>
         <source>切换屏幕需要操作权：已申请，取得后再选</source>
         <translation>Switching screens requires control: request sent — try again once granted</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2858"/>
+        <location filename="../app/MainWindow.cpp" line="2980"/>
         <source>● %1（当前可操作本机）</source>
         <translation>● %1 (currently has control)</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2862"/>
+        <location filename="../app/MainWindow.cpp" line="2984"/>
         <source>（操作权已锁定：任何控制端都操作不了本机）</source>
         <translation>(Control is locked: no viewer can operate this computer)</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2863"/>
+        <location filename="../app/MainWindow.cpp" line="2985"/>
         <source>%1
 点击查看可用操作：断开指定控制端 / 收回操作权</source>
         <translation>%1
 Click for actions: disconnect a viewer / take back control</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2875"/>
+        <location filename="../app/MainWindow.cpp" line="2997"/>
         <source>已连 %1 个控制端</source>
         <translation>%1 viewer(s) connected</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2906"/>
+        <location filename="../app/MainWindow.cpp" line="3028"/>
         <source>正在被 %1 个连接查看本机</source>
         <translation>%1 connection(s) viewing this computer</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="2907"/>
+        <location filename="../app/MainWindow.cpp" line="3029"/>
         <source>没有控制端连接</source>
         <translation>No viewers connected</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3163"/>
-        <location filename="../app/MainWindow.cpp" line="3246"/>
+        <location filename="../app/MainWindow.cpp" line="3285"/>
+        <location filename="../app/MainWindow.cpp" line="3368"/>
         <source>选择要发送的文件</source>
         <translation>Choose a file to send</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3183"/>
+        <location filename="../app/MainWindow.cpp" line="3305"/>
         <source>还没有连上对方，不能发送文字</source>
         <translation>Not connected to the other computer yet, so text cannot be sent</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3193"/>
+        <location filename="../app/MainWindow.cpp" line="3315"/>
         <source>连接已断开。</source>
         <translation>The connection was closed.</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3195"/>
+        <location filename="../app/MainWindow.cpp" line="3317"/>
         <source>还没有连上对方，请稍候再试。</source>
         <translation>Not connected to the other computer yet. Please try again in a moment.</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3197"/>
+        <location filename="../app/MainWindow.cpp" line="3319"/>
         <source>键鼠控制未开启：请先在画面上点一下，再回来发送。</source>
         <translation>Mouse and keyboard control is off. Click the screen first, then come back and send.</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3200"/>
+        <location filename="../app/MainWindow.cpp" line="3322"/>
         <source>正在申请操作权，请稍候再点一次【发送】。</source>
         <translation>Requesting control. Please click Send again in a moment.</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3203"/>
+        <location filename="../app/MainWindow.cpp" line="3325"/>
         <source>文字没有发送成功（内容为空、过长或连接已断开）。</source>
         <translation>Text could not be sent (empty, too long, or the connection was closed).</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3208"/>
+        <location filename="../app/MainWindow.cpp" line="3330"/>
         <source>已向对方发送 %1 个字符</source>
         <translation>Sent %1 characters to the other computer</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3219"/>
+        <location filename="../app/MainWindow.cpp" line="3341"/>
         <source>接收目录不可用：%1</source>
         <translation>Receive folder is unavailable: %1</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3224"/>
+        <location filename="../app/MainWindow.cpp" line="3346"/>
         <source>无法打开接收目录：%1</source>
         <translation>Cannot open the receive folder: %1</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3268"/>
+        <location filename="../app/MainWindow.cpp" line="3390"/>
         <source>口令不合规，未开始监听</source>
         <translation>Invalid password, listening not started</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3280"/>
+        <location filename="../app/MainWindow.cpp" line="3402"/>
         <source>监听失败</source>
         <translation>Listening failed</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3328"/>
+        <location filename="../app/MainWindow.cpp" line="3450"/>
         <source>当前没有在监听</source>
         <translation>&quot;Not listening&quot;</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3334"/>
+        <location filename="../app/MainWindow.cpp" line="3456"/>
         <source>已急停：本机不再接受连接</source>
         <translation>&quot;Panic stop: this machine refuses new connections&quot;</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3483"/>
+        <location filename="../app/MainWindow.cpp" line="3606"/>
         <source>剪贴板未同步：%1</source>
         <translation>Clipboard not synced: %1</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3143"/>
+        <location filename="../app/MainWindow.cpp" line="3265"/>
         <source>正在传输 %1 个文件</source>
         <translation>Sending %1 files</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3525"/>
+        <location filename="../app/MainWindow.cpp" line="3648"/>
         <source>对方复制了 %1 个文件</source>
         <translation>The other side copied %1 files</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3530"/>
+        <location filename="../app/MainWindow.cpp" line="3653"/>
         <source>%1 个文件已就绪，可直接粘贴</source>
         <translation>%1 files are ready to paste</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3687"/>
+        <location filename="../app/MainWindow.cpp" line="3810"/>
         <source>%1 | %2x%3 | %4 fps | %5 Mbps | 累计 %6 帧</source>
         <translation>%1 | %2x%3 | %4 fps | %5 Mbps | %6 frames total</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3688"/>
+        <location filename="../app/MainWindow.cpp" line="3811"/>
         <source>推送中</source>
         <translation>Streaming</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3698"/>
+        <location filename="../app/MainWindow.cpp" line="3821"/>
         <source> | 注入 %1 次</source>
         <translation> | %1 injected</translation>
     </message>
     <message>
-        <location filename="../app/MainWindow.cpp" line="3700"/>
+        <location filename="../app/MainWindow.cpp" line="3823"/>
         <source>（失败 %1）</source>
         <translation> (%1 failed)</translation>
     </message>
@@ -1250,8 +1255,8 @@ When turned off the CPU does the work instead: same picture, just slower. Only t
     </message>
     <message>
         <location filename="../app/PrivacyCurtain.cpp" line="86"/>
-        <source>对方画面已定格，操作权已收回</source>
-        <translation>&quot;The remote view is frozen and input control has been taken back&quot;</translation>
+        <source>对方画面已黑屏，操作权已收回</source>
+        <translation>The remote screen is blacked out and input control has been taken back</translation>
     </message>
 </context>
 <context>
@@ -1503,31 +1508,36 @@ they may also have locked keyboard and mouse input.</translation>
     </message>
     <message>
         <location filename="../app/Dialogs.cpp" line="703"/>
+        <source>捕获 Win 键（不弹出本机开始菜单）</source>
+        <translation>Capture the Win key (do not open the local Start menu)</translation>
+    </message>
+    <message>
+        <location filename="../app/Dialogs.cpp" line="707"/>
         <source>隐藏悬浮操作条</source>
         <translation>Hide overlay bar</translation>
     </message>
     <message>
-        <location filename="../app/Dialogs.cpp" line="709"/>
+        <location filename="../app/Dialogs.cpp" line="713"/>
         <source>发送限速</source>
         <translation>Send speed limit</translation>
     </message>
     <message>
-        <location filename="../app/Dialogs.cpp" line="713"/>
+        <location filename="../app/Dialogs.cpp" line="717"/>
         <source>不限</source>
         <translation>Unlimited</translation>
     </message>
     <message>
-        <location filename="../app/Dialogs.cpp" line="734"/>
+        <location filename="../app/Dialogs.cpp" line="738"/>
         <source>确定</source>
         <translation>OK</translation>
     </message>
     <message>
-        <location filename="../app/Dialogs.cpp" line="735"/>
+        <location filename="../app/Dialogs.cpp" line="739"/>
         <source>取消</source>
         <translation>Cancel</translation>
     </message>
     <message>
-        <location filename="../app/Dialogs.cpp" line="742"/>
+        <location filename="../app/Dialogs.cpp" line="746"/>
         <source>以上设置会自动保存，键鼠控制与悬浮操作条显隐除外。</source>
         <translation>All settings above are saved, except mouse and keyboard control and overlay bar visibility.</translation>
     </message>

@@ -11,6 +11,7 @@
 #include "protocol/InputEvent.h"
 
 #include <QMainWindow>
+#include <QPointer>
 #include <QRect>
 #include <QSize>
 #include <QString>
@@ -21,6 +22,7 @@
 #include <unordered_map>
 
 class QAction;
+class QEvent;
 class QLabel;
 class QMenu;
 class QProgressBar;
@@ -42,6 +44,8 @@ class FileReceiver;
 class FileSender;
 class GlobalHotkey;
 class H264Decoder;
+class KeyboardHook;
+class KeyboardHookPlatform;
 class PrivacyCurtain;
 class RemoteView;
 class ScreenOverlayBar;
@@ -225,6 +229,11 @@ public:
     void setInputEnabledForTest(bool on);
     bool inputEnabled() const { return inputEnabled_; }
 
+    // 【设置…】里「捕获 Win 键（不弹出本机开始菜单）」的当前值（跨会话保存，默认开）。
+    bool captureWinKeyEnabled() const { return captureWinKey_; }
+    // 测试注入钩子平台（不接管所有权；必须比窗口活得久）。
+    void setKeyboardHookPlatformForTest(lanrdp::KeyboardHookPlatform *platform);
+
 signals:
     void handshakeResult(bool ok, const QString &message);
     void frameReceived(const QSize &size, qint64 bytes);
@@ -294,6 +303,9 @@ protected:
     // 关闭窗口：正在待客/被看时收进通知区域，空闲时真的退出。
     void closeEvent(QCloseEvent *event) override;
 
+    // 焦点 / 窗口激活变化时刷新 Win 键门控（见 refreshWinKeyGate）。
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
 public slots:
     // 清空运行日志。改为只清**内存缓冲**，不动落盘文件。
     void clearLog();
@@ -354,6 +366,14 @@ private:
     // 把该格画面的键鼠 / 拖拽接到**该格**的连接（不是「当前选中格」——
     // 事件自带来源，跟着来源走才对）。
     void wireRendererInput(lanrdp::RemoteView *view);
+
+    // ---- K-1：捕获 Win 键（低级键盘钩子）----
+    // 重算门控并同步给钩子；门控首次打开时才安装（安装失败降级回旧行为、提示一次）。
+    void refreshWinKeyGate();
+    // 钩子吞掉并转发的 Win 键：异步回到 GUI 线程后交给当时聚焦的画面控件。
+    void onWinKeyCaptured(quint16 vk, bool extended, bool pressed);
+    // 画面控件 -> 所属格（找不到返回 nullptr）。
+    lanrdp::RemoteView *viewForRenderer(lanrdp::ScreenRenderer *renderer) const;
 
     // 该格的那条连接（可空）。
     lanrdp::ClientConnection *connectionOf(lanrdp::RemoteView *view) const;
@@ -617,6 +637,14 @@ private:
 
     // 【设置… → 隐藏悬浮操作条】：彻底隐藏（热区也不唤出）。仅本次运行，不落盘。
     bool    barsHidden_ = false;
+    // 【设置… → 捕获 Win 键】：控制端会话中吞掉左右 Win（低级键盘钩子），
+    // 让 Win 只发往对方、不弹本机开始菜单。跨会话保存（app/captureWinKey），默认开。
+    bool    captureWinKey_ = true;
+    // 钩子对象与状态。钩子单实例（全局单例钩子），多格只由焦点决定转发目标。
+    lanrdp::KeyboardHook *keyboardHook_ = nullptr;
+    bool    winKeyHookInstallTried_ = false;   // 安装失败过就不再重试 / 不再刷提示
+    // 左右 Win 按下时被转发到的画面控件（抬起必须回到同一个 —— 期间焦点可能换格）。
+    QPointer<lanrdp::ScreenRenderer> winKeyTargets_[2];
     // 【视图 → 悬浮操作条常显】勾选：true = 始终显示；false = 自动隐藏（默认，
     // 单格且连接活着且有画面时收起，鼠标无按键移到画面顶部才出现）。仅本次运行。
     bool    barsAlwaysVisible_ = false;

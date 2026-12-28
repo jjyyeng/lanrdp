@@ -295,6 +295,8 @@ private slots:
     // F-8：发送限速设置（下拉预设、可记住）+ 状态栏【取消】按钮
     void settingsDialogOffersSendRateLimitPresets();
     void remembersSendRateLimit();
+    // K-1：捕获 Win 键默认开、改了就跨会话记住
+    void remembersCaptureWinKeySwitch();
     void sendCancelButtonCancelsTransfer();
 };
 
@@ -1719,6 +1721,7 @@ void TestMainWindowUi::dialogsRoundTripTheirConfig()
     sc.trayResident   = true;
     sc.singleInstance = true;
     sc.inputEnabled   = true;
+    sc.captureWinKey  = false;
     lanrdp::SettingsDialog setDlg(sc);
 
     const auto sc2 = setDlg.config();
@@ -1728,6 +1731,7 @@ void TestMainWindowUi::dialogsRoundTripTheirConfig()
     QVERIFY2(sc2.trayResident, "托盘开关应当忠实反映入参");
     QVERIFY2(sc2.singleInstance, "单实例开关应当忠实反映入参");
     QVERIFY2(sc2.inputEnabled, "键鼠开关应当忠实反映入参");
+    QVERIFY2(!sc2.captureWinKey, "捕获 Win 键开关应当忠实反映入参");
 }
 
 // 邀请串是「照抄就能连上」的文本：三行分别对应【新连接…】的三个框，
@@ -1792,7 +1796,7 @@ void TestMainWindowUi::settingsDialogHoldsTheGlobalSwitches()
 {
     lanrdp::SettingsDialog dlg({});
 
-    // 八项都要在。少一项的后果是「这个开关在界面上不存在」，比多一项严重得多。
+    // 九项都要在。少一项的后果是「这个开关在界面上不存在」，比多一项严重得多。
     struct Expect {
         const char *name;
         const char *what;
@@ -1806,6 +1810,7 @@ void TestMainWindowUi::settingsDialogHoldsTheGlobalSwitches()
         {"singleInstanceCheck", "同时只开一个窗口", false},
         {"autoStartCheck", "开机后自动开始等待连接", false},
         {"inputCheck", "键鼠控制", false},
+        {"captureWinKeyCheck", "捕获 Win 键（不弹出本机开始菜单）", true},
         {"overlayBarHiddenCheck", "隐藏悬浮操作条", false},
     };
 
@@ -4764,6 +4769,35 @@ void TestMainWindowUi::remembersSendRateLimit()
     {
         MainWindow w(testLogPath(), ini);
         QCOMPARE(w.sendRateLimitBytesPerSecond(), quint64(512 * 1024));
+    }
+}
+
+// K-1：设置里的「捕获 Win 键」默认开，改了就跨会话记住（与其它 app/* 开关同规矩）。
+void TestMainWindowUi::remembersCaptureWinKeySwitch()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString ini = QDir(dir.path()).absoluteFilePath(QStringLiteral("session.ini"));
+
+    {
+        MainWindow w(testLogPath(), ini);
+        QVERIFY2(w.captureWinKeyEnabled(), "捕获 Win 键默认应当开着");
+        lanrdp::SettingsDialog::Config picked;
+        picked.captureWinKey = false;
+        w.applySettings(picked);
+        QVERIFY2(!w.captureWinKeyEnabled(), "关掉应当立刻生效");
+    }
+    {
+        MainWindow w(testLogPath(), ini);
+        QVERIFY2(!w.captureWinKeyEnabled(), "关掉也要被记住");
+        lanrdp::SettingsDialog::Config picked;
+        picked.captureWinKey = true;
+        w.applySettings(picked);
+        QVERIFY(w.captureWinKeyEnabled());
+    }
+    {
+        MainWindow w(testLogPath(), ini);
+        QVERIFY2(w.captureWinKeyEnabled(), "重新打开也要被记住");
     }
 }
 

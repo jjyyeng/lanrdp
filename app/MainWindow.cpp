@@ -37,6 +37,7 @@
 #include "protocol/InputEvent.h"
 #include "viewer/AudioPlayer.h"
 #include "viewer/EmptyState.h"
+#include "viewer/KeyboardHook.h"
 #include "viewer/ModifierKeyGuard.h"
 #include "viewer/RemoteView.h"
 #include "viewer/ScreenOverlayBar.h"
@@ -51,6 +52,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QEvent>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -211,6 +213,8 @@ MainWindow::MainWindow(const QString &logFilePath, const QString &sessionFilePat
             autoStartOn_ = *on;
         if (const auto limit = sessionStore_.loadAppNumber(lanrdp::appSendRateLimitKey()))
             sendRateLimit_ = quint64(qMax<qint64>(0, *limit));
+        if (const auto on = sessionStore_.loadAppSwitch(lanrdp::appCaptureWinKeyKey()))
+            captureWinKey_ = *on;
 
         // 自启项**跟着配置文件走**：配置文件不是默认那一份（单测传进来的临时 ini）时
         // 写测试键 —— 否则跑一次界面测试就往用户真实的自启列表里塞一条测试 exe，
@@ -251,6 +255,15 @@ MainWindow::MainWindow(const QString &logFilePath, const QString &sessionFilePat
     // 远端时才给它挂上一条。这样「没连过」就是「没有连接对象」，不必再维护一个
     // 「连接对象存在但其实空闲」的中间态。
     buildUi();          // 建视窗 + 接线（含每格的条上控件与网格选中）
+
+    // K-1：捕获左右 Win 的低级键盘钩子。构造时**只建对象不安装** —— 门控首次打开
+    // （窗口激活 + 画面有焦点 + 键鼠开着 + 连接已握手）时才 install，避免后台 / 被控端
+    // 角色白挂一个全局钩子，也避免无桌面环境里一启动就去调 SetWindowsHookEx。
+    keyboardHook_ = new lanrdp::KeyboardHook(this);
+    connect(keyboardHook_, &lanrdp::KeyboardHook::winKeyCaptured,
+            this, &MainWindow::onWinKeyCaptured);
+    if (qApp)
+        qApp->installEventFilter(this);   // 焦点 / 激活变化时刷新门控
     setupClipboard();   // 剪贴板同步（文本 + 文件清单）
     setupDiscovery();   // 局域网自动发现（UDP 广播；失败只记日志）
 
@@ -540,6 +553,12 @@ bool MainWindow::hasToken() const
 
 MainWindow::~MainWindow()
 {
+    // K-1：先摘全局键盘钩子与全局事件过滤器 —— 窗口拆除期间残留钩子会继续吞 Win。
+    if (qApp)
+        qApp->removeEventFilter(this);
+    if (keyboardHook_)
+        keyboardHook_->uninstall();
+
     // 诊断日志出口挂在子对象上：先摘掉，免得拆窗口时还有回调写进已失效的 logPort_。
     if (tray_)
         tray_->setLogSink({});
@@ -803,6 +822,7 @@ void MainWindow::relayoutGrid(int selectAfter)
     onGridSelectionChanged(grid_->selectedIndex());
 
     refreshAfterGridLayout();
+    refreshWinKeyGate();
 }
 
 // 占满 / 还原只改格子尺寸、不改格数：同一组派生状态刷新。
@@ -1107,7 +1127,7 @@ void MainWindow::buildHostMenu()
     privacyAction_ = hostMenu_->addAction(tr("隐私遮挡"));
     privacyAction_->setObjectName(QStringLiteral("actionPrivacyCurtain"));
     privacyAction_->setStatusTip(
-        tr("立刻让本机屏幕变黑、定格对方画面并收回操作权；再点一次恢复（%1）")
+        tr("立刻让本机屏幕与对方画面变黑、收回操作权；再点一次恢复（%1）")
             .arg(privacyHotkeyText()));
     connect(privacyAction_, &QAction::triggered, this, &MainWindow::togglePrivacyCurtain);
 
@@ -1140,7 +1160,7 @@ void MainWindow::refreshHostMenu()
         privacyAction_->setText(curtainOn_ ? tr("取消遮挡")
                                            : tr("隐私遮挡"));
         privacyAction_->setStatusTip(
-            tr("立刻让本机屏幕变黑、定格对方画面并收回操作权；再点一次恢复（%1）")
+            tr("立刻让本机屏幕与对方画面变黑、收回操作权；再点一次恢复（%1）")
                 .arg(privacyHotkeyText()));
     }
 
@@ -1642,6 +1662,8 @@ void MainWindow::changeEvent(QEvent *event)
 
     QMainWindow::changeEvent(event);
 
+    if (event->type() == QEvent::WindowStateChange)
+        refreshWinKeyGate();
     if (event->type() != QEvent::WindowStateChange)
         return;
     if (!lanrdp::hideToTrayOnMinimize(trayResident_, tray_ && tray_->isVisible(),
@@ -2117,6 +2139,7 @@ void MainWindow::wireConnection(lanrdp::RemoteView *view)
                     updateConnectionUi();
                 }
                 Q_UNUSED(view);
+                refreshWinKeyGate();
                 emit handshakeResult(ok, message);
             });
 
@@ -2461,6 +2484,7 @@ void MainWindow::openSettingsDialog()
     cfg.singleInstance = singleInstance_;
     cfg.autoStart      = autoStartOn_;
     cfg.inputEnabled   = inputEnabled_;
+    cfg.captureWinKey  = captureWinKey_;
     cfg.overlayBarHidden = barsHidden_;
     cfg.sendRateLimit  = sendRateLimit_;
 
@@ -2511,6 +2535,16 @@ void MainWindow::applySettings(const lanrdp::SettingsDialog::Config &picked)
         syncOverlayBarPolicies();
     }
 
+    // K-1：会话中捕获 Win 键（跨会话保存，默认开）。关掉后本机 Win 快捷键与开始菜单
+    // 恢复，Win 不再发给远端。
+    if (picked.captureWinKey != captureWinKey_) {
+        captureWinKey_ = picked.captureWinKey;
+        persistAppSwitch(lanrdp::appCaptureWinKeyKey(), captureWinKey_);
+        refreshWinKeyGate();
+        log(captureWinKey_ ? QStringLiteral("已开启：会话中捕获 Win 键（不弹出本机开始菜单）")
+                           : QStringLiteral("已关闭：会话中不再捕获 Win 键（本机开始菜单恢复）"));
+    }
+
     if (picked.sendRateLimit != sendRateLimit_) {
         sendRateLimit_ = picked.sendRateLimit;
         applySendRateLimit();
@@ -2539,6 +2573,94 @@ void MainWindow::setInputEnabledForTest(bool on)
 
     log(inputEnabled_ ? QStringLiteral("已启用远程键鼠控制：点一下画面即可操作远端")
                       : QStringLiteral("已停用远程键鼠控制"));
+    refreshWinKeyGate();
+}
+
+// K-1：Win 键门控的唯一计算口。
+// 五项全真才吞（真值表见 KeyboardHook.h::winKeyGateAllows）：设置开着 + 本窗口激活 +
+// 焦点在某个 ScreenRenderer 上 + 该格键鼠开着 + 该格连接已握手。
+// 门控变化只改原子标志；钩子**首次**需要时才安装，失败一次后不再重试、不再刷提示。
+void MainWindow::refreshWinKeyGate()
+{
+    auto *focused = qobject_cast<lanrdp::ScreenRenderer *>(QApplication::focusWidget());
+    lanrdp::RemoteView *view = focused ? viewForRenderer(focused) : nullptr;
+    const lanrdp::ClientConnection *c = view ? connectionOf(view) : nullptr;
+
+    const bool allowed = lanrdp::winKeyGateAllows(
+        captureWinKey_,
+        isActiveWindow(),
+        focused != nullptr,
+        focused && focused->inputEnabled(),
+        c && c->ready());
+
+    if (!keyboardHook_)
+        return;
+
+    if (allowed && !keyboardHook_->isInstalled()) {
+        if (winKeyHookInstallTried_)
+            return;   // 已失败过：保持旧行为（Win 仍弹本机开始菜单），不重复提示
+        winKeyHookInstallTried_ = true;
+        if (!keyboardHook_->install()) {
+            log(QStringLiteral("⚠ 无法安装 Win 键键盘钩子（SetWindowsHookEx 失败）：按 Win 时本机开始菜单仍会弹出"));
+            showTransientStatus(tr("无法捕获 Win 键：本机开始菜单仍会弹出"), 6000);
+            return;
+        }
+        log(QStringLiteral("Win 键键盘钩子已安装：按 Win 只发往对方，不再弹出本机开始菜单"));
+    }
+    keyboardHook_->setCaptureEnabled(allowed);
+}
+
+// 钩子吞掉并转发来的 Win 键（Queued 到达 GUI 线程）：
+// 按下 -> 交给当时聚焦的格并记住它；抬起 -> 回到按下时那一格（期间焦点可能已换格）。
+// 按下时若已失焦 / 该格没了连接，就丢掉（系统侧已被吞，不会误弹开始菜单）。
+void MainWindow::onWinKeyCaptured(quint16 vk, bool extended, bool pressed)
+{
+    const int idx = (vk == 0x5Cu) ? 1 : 0;
+    if (pressed) {
+        auto *r = qobject_cast<lanrdp::ScreenRenderer *>(QApplication::focusWidget());
+        lanrdp::RemoteView *view = r ? viewForRenderer(r) : nullptr;
+        if (!r || !view || !connectionOf(view))
+            return;
+        if (r->handleRawKey(vk, extended, true))
+            winKeyTargets_[idx] = r;
+    } else {
+        lanrdp::ScreenRenderer *r = winKeyTargets_[idx].data();
+        winKeyTargets_[idx].clear();
+        if (r)
+            r->handleRawKey(vk, extended, false);
+    }
+}
+
+lanrdp::RemoteView *MainWindow::viewForRenderer(lanrdp::ScreenRenderer *renderer) const
+{
+    if (!renderer)
+        return nullptr;
+    for (lanrdp::RemoteView *v : views_) {
+        if (v && v->renderer() == renderer)
+            return v;
+    }
+    return nullptr;
+}
+
+bool MainWindow::eventFilter(QObject *watched, QEvent *event)
+{
+    switch (event->type()) {
+    case QEvent::FocusIn:
+    case QEvent::FocusOut:
+    case QEvent::WindowActivate:
+    case QEvent::WindowDeactivate:
+        refreshWinKeyGate();
+        break;
+    default:
+        break;
+    }
+    return QMainWindow::eventFilter(watched, event);
+}
+
+void MainWindow::setKeyboardHookPlatformForTest(lanrdp::KeyboardHookPlatform *platform)
+{
+    if (keyboardHook_)
+        keyboardHook_->setPlatform(platform);
 }
 
 // 主动断开当前控制端连接（画面停更、令牌释放、界面复位）。
@@ -3399,6 +3521,7 @@ void MainWindow::handleClientDisconnected(lanrdp::RemoteView *view)
 
     updateConnectionUi();
     updateClipboardTarget();  // 会话没了，同步目标退回被控端的令牌持有者
+    refreshWinKeyGate();      // 连接断了：该格不再是「已就绪的可控画面」
 }
 
 // 按当前状态刷新条上按钮的文案与可用性 —— **逐格**刷。

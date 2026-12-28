@@ -62,6 +62,8 @@ QString appSingleInstanceKey();
 QString appAutoStartKey();
 // 文件发送限速（字节/秒，0 = 不限）。数值型偏好，走下面的 loadAppNumber/saveAppNumber。
 QString appSendRateLimitKey();
+// 控制端会话中捕获左右 Win 键（低级键盘钩子，不弹出本机开始菜单）。默认开。
+QString appCaptureWinKeyKey();
 
 // ini 的读写。
 //
